@@ -20,12 +20,13 @@ Dépose un enregistrement audio : l'application retrouve où il a été fait en 
 4. **Dépose ton fichier** (mp3, m4a, wav, mp4…).
    - Si le fichier contient l'heure d'enregistrement (iPhone, etc.), l'analyse démarre toute seule.
    - Sinon, indique la date (et l'heure si tu la connais), puis clique sur **Lancer l'analyse complète**.
-5. L'application enchaîne :
-   - la détection des passages d'avions dans l'audio ;
-   - le téléchargement des traces adsb.lol du jour (environ 4 Go par jour, gardées en cache) ;
-   - la conversion des traces pour ta zone (quelques minutes) ;
-   - la localisation, avec l'altitude du sol (Open-Meteo) et le contrôle du bruit des jets.
-6. Résultat : coordonnées, heure de début, niveau de confiance, carte et lien Google Maps.
+5. L'application détecte les passages d'avions dans l'audio, puis télécharge et convertit les traces
+   adsb.lol du jour (environ 4 Go par jour, gardées en cache).
+6. **Elle s'arrête pour que tu vérifies les passages** : elle propose les plus crédibles (vitesse d'avion,
+   distance d'au moins 300 m, vraie courbe en S) et marque les autres avec la raison du doute. Contrôle-les
+   avec le zoom, ajoute les vraies courbes à la main si besoin, puis clique sur **📍 Localiser**.
+7. Résultat : coordonnées, heure de début, niveau de confiance, carte et lien Google Maps.
+   Un même avion n'est jamais utilisé pour deux passages (sauf option dans la barre de gauche).
 
 ## Si la détection automatique se trompe
 
@@ -38,7 +39,7 @@ Dans la section **2. Passages d'avions** :
 - avec le **zoom** (curseurs de temps et de fréquences, ou « Aller au passage »), encadre une seule courbe,
   la plus basse s'il y a des harmoniques, puis clique sur **Ajouter la courbe de cette fenêtre comme passage** ;
 - garde au moins 2 passages d'avions volant dans des directions différentes, puis clique sur
-  **Relancer la localisation**.
+  **📍 Localiser**.
 
 ## Bon à savoir
 

@@ -104,10 +104,15 @@ with st.sidebar:
     temp_c = st.slider("Température de l'air (°C)", -30, 40, 15, help="Change la vitesse du son.")
     props_only = st.checkbox("Avions à hélice seulement", True,
                              help="Les jets ne produisent quasiment pas de raie nette.")
-    max_refine = st.select_slider("Hypothèses affinées", [150, 300, 600, 1000], 300,
+    max_refine = st.select_slider("Hypothèses affinées", [150, 300, 600, 1000], 600,
                                   help="Plus = plus sûr mais plus lent.")
-    n_auto = st.select_slider("Passages utilisés en automatique", [2, 3], 2)
-    auto_run = st.checkbox("Lancer automatiquement au dépôt du fichier", True)
+    n_auto = st.select_slider("Passages proposés automatiquement", [2, 3], 2)
+    auto_run = st.checkbox("Lancer l'analyse au dépôt du fichier", True)
+    no_review = st.checkbox("Localiser sans me faire vérifier les passages", False,
+                            help="Déconseillé : la détection automatique se trompe souvent sur les vrais "
+                                 "enregistrements (bourdonnements, voitures).")
+    same_ac = st.checkbox("Autoriser le même avion pour deux passages", False,
+                          help="Seulement si un avion tourne en rond au-dessus du lieu.")
     st.divider()
     cfg_path = os.path.join(P.ROOT, "reglages.json")
     try:
@@ -212,19 +217,22 @@ def run_locate(pass_files):
     ensure_tracks()
     S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
                                  S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
-                                 props_only=props_only, max_refine=max_refine, box=box)
+                                 props_only=props_only, max_refine=max_refine, box=box,
+                                 same_aircraft=same_ac)
+    S.need_review = False
 
 
 go = st.button("▶ Lancer l'analyse complète", type="primary")
 if go or (auto_run and S.pop("just_uploaded", False) and not unknown):
+    S.results = None
     S.passes, S.det_png = step("Détection des passages d'avions dans l'audio", P.detect, S.audio, S.job, temp_c)
-    best = sorted(S.passes, key=lambda r: -r.get("quality", 0))[:n_auto]
-    for r in S.passes:
-        r["utiliser"] = r in best
+    chosen = P.annotate_passes(S.passes, n_auto)
     S.sel_version = S.get("sel_version", 0) + 1
-    run_locate([r["fichier"] for r in S.passes if r["utiliser"]])
-    if len(S.passes) < 2:
-        ensure_tracks()   # pour que l'ajout manuel puisse relancer vite
+    ensure_tracks()                      # les traces sont pretes pour la localisation
+    if no_review and len(chosen) >= 2:
+        run_locate([r["fichier"] for r in chosen])
+    else:
+        S.need_review = True
 
 # --------------------------------------------------------------------------- 4. passages
 st.subheader("2. Passages d'avions")
@@ -266,6 +274,7 @@ st.caption("Vue d'ensemble, une ligne = 10 min. Un passage d'avion à hélice es
            "sur 1 à 3 min. Bleu : passages utilisés ; gris : détectés mais non utilisés.")
 
 if S.passes:
+    S.passes.sort(key=lambda r: (not r.get("utiliser"), not r.get("plausible", True), r["t_cpa_rx_s"]))
     tab = pd.DataFrame([{
         "passage": P.pass_label(pname(r)),
         "utilisé": "✔" if r.get("utiliser") else "",
@@ -275,6 +284,7 @@ if S.passes:
         "résidu (Hz)": round(r["rms_hz"], 2),
         "contraste (dB)": None if pd.isna(r.get("contrast_db")) else round(r["contrast_db"], 1),
         "origine": "manuel" if r.get("manuel") else "auto",
+        "crédible": "✓" if r.get("plausible", True) and not r.get("raison") else (r.get("raison") or "✓"),
     } for r in S.passes])
     st.dataframe(tab, hide_index=True, use_container_width=True)
     labels = {P.pass_label(pname(r)): r for r in S.passes}
@@ -285,7 +295,12 @@ if S.passes:
         r["utiliser"] = k in chosen
     st.caption("La détection automatique peut se tromper (bourdonnements de machines, voitures) : "
                "retire les passages douteux et ajoute les bons à la main avec le zoom ci-dessous.")
-elif S.get("det_png"):
+if S.get("need_review"):
+    st.info("**Étape suivante : vérifie les passages avant de localiser.** Les passages proposés sont ceux qui "
+            "ressemblent le plus à des avions, mais la détection automatique peut se tromper. Contrôle-les avec le "
+            "zoom (« Aller au passage »), retire les douteux, ajoute les vraies courbes en S à la main, puis clique "
+            "sur **📍 Localiser** en bas de cette section. Il faut au moins 2 passages d'avions différents.")
+if S.get("det_png") and not S.passes:
     st.warning("Aucun passage net détecté automatiquement : repère les courbes avec le zoom ci-dessous.")
 
 # ---- zoom + ajout manuel
@@ -322,6 +337,8 @@ if add:
     out = quick("Ajustement du passage", P.manual_pass, S.audio, S.job, zt[0], zt[1], zf[0], zf[1], temp_c)
     if out:
         r, png = out
+        ok, why = P.plausibility(r)
+        r["plausible"], r["raison"] = True, ("⚠ " + why) if not ok else ""
         r["utiliser"] = True
         if not any(p.get("manuel") for p in S.passes):   # 1er passage manuel : on decoche l'automatique
             for p in S.passes:
@@ -334,7 +351,7 @@ if S.get("manual_png") and os.path.exists(S.manual_png):
     st.image(S.manual_png, caption="Dernier passage ajouté à la main : la courbe blanche doit suivre les points.",
              width=700)
 
-if S.passes and st.button("🔁 Relancer la localisation avec les passages cochés"):
+if S.passes and st.button("📍 Localiser avec les passages choisis", type="primary"):
     run_locate([r["fichier"] for r in S.passes if r.get("utiliser")])
 
 # --------------------------------------------------------------------------- 5. resultats

@@ -999,6 +999,11 @@ def cmd_locate(a):
                 raw.append(dict(lat=float(np.mean(lats)), lon=float(np.mean(lons)), offset=float(np.mean(offs)),
                                 tracks=[int(P0["k"][i])] + [int(p["k"][j[i]]) for p, j, _ in match],
                                 spread=float(max(dd[i] for _, _, dd in match))))
+    if len(events) > 1 and not a.allow_same_aircraft:
+        n0 = len(raw)
+        raw = [r for r in raw if len(set(r["tracks"])) == len(r["tracks"])]
+        if n0 - len(raw):
+            print(f"{n0 - len(raw)} hypotheses ecartees : le meme avion pour deux passages")
     print(f"{len(raw)} hypotheses brutes (avion(s) + decalage temporel)")
     if not raw:
         sys.exit("aucune hypothese : elargis --speed-tol, --dist-tol, --match-radius ou --start-uncert")
@@ -1253,6 +1258,8 @@ def add_locate_args(q, tracks_required=True):
     q.add_argument("--offset-step", type=float, default=2, help="pas d'echantillonnage des traces (s)")
     q.add_argument("--time-tol", type=float, default=5, help="accord sur l'heure de debut entre passages (s)")
     q.add_argument("--no-prefilter", action="store_true", help="charge toutes les traces (vitesse/altitude)")
+    q.add_argument("--allow-same-aircraft", action="store_true",
+                   help="autorise un meme avion pour deux passages (avion qui tourne en rond)")
     q.add_argument("--bbox", help="lat1,lon1,lat2,lon2 pour limiter la zone")
     q.add_argument("--types", help="codes OACI a garder, ex: PC12,B350,C208")
     q.add_argument("--props-only", action="store_true",

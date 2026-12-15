@@ -337,6 +337,55 @@ def spectro(audio, out_png, tmin=None, tmax=None, fmin=40, fmax=600):
     return out_png
 
 
+def plausibility(r):
+    """Un passage d'avion a helice est-il physiquement credible ? Renvoie (ok, raison)."""
+    v, d = r["v_ms"], r["d_slant_m"]
+    tau = d / max(v, 1e-6)                        # duree caracteristique du virage de frequence
+    t = np.asarray(r["t"])
+    avant, apres = (r["t_cpa_rx_s"] - t.min()) / tau, (t.max() - r["t_cpa_rx_s"]) / tau
+    if v < 40:
+        return False, f"trop lent pour un avion ({v / D.KT:.0f} kt)"
+    if v > 170:
+        return False, f"trop rapide pour une hélice ({v / D.KT:.0f} kt)"
+    if d < 300:
+        return False, f"trop proche ({d:.0f} m) : voiture ou machine ?"
+    if d > 15000:
+        return False, f"trop loin ({d / 1000:.0f} km)"
+    if r["f0_hz"] < 40:
+        return False, "fréquence trop basse"
+    if tau < 5 or max(avant, apres) > 10:
+        return False, "saut brusque plutôt qu'une courbe en S"
+    if min(avant, apres) < 0.3:
+        return False, "on ne voit qu'un côté de la courbe"
+    return True, ""
+
+
+def annotate_passes(passes, n_auto=2, min_gap=120):
+    """Marque vraisemblance et doublons, puis choisit automatiquement n_auto passages credibles,
+    distincts et espaces d'au moins min_gap secondes."""
+    for r in passes:
+        ok, why = plausibility(r)
+        if r.get("manuel"):     # choisi par l'utilisateur : on previent sans l'exclure
+            r["plausible"], r["raison"] = True, ("⚠ " + why) if not ok else ""
+        else:
+            r["plausible"], r["raison"] = ok, why
+    good = sorted([r for r in passes if r["plausible"]], key=lambda r: -r.get("quality", 0))
+    kept = []
+    for r in good:
+        twin = next((k for k in kept if abs(k["t_cpa_rx_s"] - r["t_cpa_rx_s"]) < 30), None)
+        if twin:
+            r["plausible"], r["raison"] = False, f"doublon probable de {pass_label(os.path.basename(twin['fichier'])[:-5])}"
+        else:
+            kept.append(r)
+    chosen = []
+    for r in kept:
+        if len(chosen) < n_auto and all(abs(c["t_cpa_rx_s"] - r["t_cpa_rx_s"]) >= min_gap for c in chosen):
+            chosen.append(r)
+    for r in passes:
+        r["utiliser"] = r in chosen
+    return chosen
+
+
 def detect(audio, job_dir, temp_c=15):
     outdir = os.path.join(job_dir, "passages")
     run_cli(["detect", audio, "--outdir", outdir, "--temp-c", temp_c])
@@ -404,7 +453,7 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
 
 # --------------------------------------------------------------------------- localisation
 def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
-           max_refine=300, auto_elev=True, box=None):
+           max_refine=300, auto_elev=True, box=None, same_aircraft=False):
     out = os.path.join(job_dir, "candidats.csv")
     args = ["locate", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
             "--start-uncert", uncert_s, "--temp-c", temp_c, "--max-refine", max_refine, "--top", 10,
@@ -413,6 +462,8 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
         args += ["--bbox", ",".join(str(v) for v in box)]
     if props_only:
         args.append("--props-only")
+    if same_aircraft:
+        args.append("--allow-same-aircraft")
     if not auto_elev:
         args.append("--no-auto-elev")
     run_cli(args)
@@ -457,7 +508,10 @@ def _draw(ax, spec, t0, t1, fmin, fmax, passes, vmax=None, fontsize=9):
             continue
         tm = np.linspace(max(p["tmin"], t0), min(p["tmax"], t1), 300)
         fm = D.doppler_model(tm, p["f0"], p["v"], p["d"], p["tc"], p["c"])
-        col = "#00e5ff" if p["used"] else "#bdbdbd"
+        if not p["used"] and not p.get("plausible", True):   # passage douteux : trait discret, sans etiquette
+            ax.plot(tm, fm, ":", color="#9e9e9e", lw=0.6, alpha=0.6)
+            continue
+        col = "#00e5ff" if p["used"] else "#e0e0e0"
         ax.plot(tm, fm, "--", color=col, lw=1.6 if p["used"] else 1.0)
         tx = min(max(p["tcpa"], t0), t1)
         fy = float(D.doppler_model(np.array([tx]), p["f0"], p["v"], p["d"], p["tc"], p["c"])[0])
@@ -503,7 +557,8 @@ def fig_zoom(spec, t0, t1, fmin, fmax, passes):
 def passes_for_plot(passes, name_fn):
     out = []
     for r in passes:
-        out.append(dict(label=pass_label(name_fn(r)), used=bool(r.get("utiliser")), f0=r["f0_hz"], v=r["v_ms"],
+        out.append(dict(label=pass_label(name_fn(r)), used=bool(r.get("utiliser")),
+                        plausible=bool(r.get("plausible", True)), f0=r["f0_hz"], v=r["v_ms"],
                         d=r["d_slant_m"], tc=r["t_cpa_emit_s"], c=r["c_ms"], tcpa=r["t_cpa_rx_s"],
                         tmin=float(min(r["t"])), tmax=float(max(r["t"]))))
     return out
