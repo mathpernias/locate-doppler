@@ -1,0 +1,9 @@
+# donnees telechargees et resultats (volumineux)
+donnees_adsb/
+travaux/
+# environnement Python
+.venv/
+__pycache__/
+*.pyc
+# fichiers generes par le moteur en ligne de commande
+*.part

@@ -1,0 +1,1354 @@
+#!/usr/bin/env python3
+"""
+doppler_locate.py - Geolocalisation d'un enregistrement audio par l'effet Doppler
+des avions passant au-dessus (reconstitution de la methode de la video de colsto,
+"I discovered a sound that leaks your exact location", nov. 2026).
+
+Idee : un avion a helice emet une raie quasi pure (frequence de passage des pales,
+~50-600 Hz). Au sol, la raie descend en frequence quand l'avion passe (Doppler).
+La forme de la courbe donne la vitesse de l'avion, la distance minimale et l'instant
+du point le plus proche. En croisant ces mesures avec les traces ADS-B
+(Flightradar24, adsb.lol, OpenSky...), on retrouve les points du sol ou ces
+courbes exactes auraient ete entendues.
+
+Sous-commandes :
+  spectro        spectrogramme PNG pour reperer les courbes Doppler a l'oeil
+  extract        suit une crete (ridge) dans une fenetre temps/frequence -> CSV
+  fit            ajuste le modele Doppler -> f0, vitesse, distance, instant CPA (JSON)
+  detect         detecte et ajuste AUTOMATIQUEMENT tous les passages (remplace spectro/extract/fit)
+  auto           detect + locate en une seule commande
+  locate         croise les passages avec les traces ADS-B -> positions candidates
+  tracks-adsblol convertit des traces readsb/adsb.lol (trace_full_*.json) en CSV
+  demo           genere un jeu de test synthetique (audio + traces ADS-B)
+
+Pipeline automatique (mp3/wav/mp4 acceptes directement si ffmpeg est installe) :
+  python doppler_locate.py auto enregistrement.mp3 --tracks tracks.csv \
+         --start 2026-09-08T14:00:00Z --start-uncert 1800
+
+Pipeline manuel :
+  ffmpeg -i video.mp4 -ac 1 -ar 8000 audio.wav
+  python doppler_locate.py spectro audio.wav --fmin 40 --fmax 600 -o spectro.png
+  python doppler_locate.py extract audio.wav --tmin 180 --tmax 440 --fmin 85 --fmax 115 -o pass1.csv
+  python doppler_locate.py fit pass1.csv -o pass1.json
+  (idem pour pass2)
+  python doppler_locate.py locate pass1.json pass2.json --tracks tracks.csv \
+         --start 2026-09-08T14:00:00Z --start-uncert 600
+
+Dependances : numpy scipy pandas matplotlib  (optionnel : soundfile, folium)
+A utiliser sur tes propres enregistrements ou des defis publics.
+"""
+import argparse
+import glob
+import gzip
+import json
+import math
+import os
+import sys
+from fractions import Fraction
+
+import numpy as np
+import pandas as pd
+from scipy import ndimage, optimize, signal
+from scipy.io import wavfile
+from scipy.spatial import cKDTree
+
+R_EARTH = 6371000.0
+KT = 0.514444  # m/s par noeud
+FT = 0.3048
+
+
+def speed_of_sound(temp_c):
+    return 331.3 * math.sqrt(1.0 + temp_c / 273.15)
+
+
+def parse_time(s):
+    ts = pd.Timestamp(s)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    return ts.timestamp()
+
+
+# --------------------------------------------------------------------------- audio
+def ffmpeg_exe():
+    """ffmpeg du systeme, sinon celui fourni par le paquet pip imageio-ffmpeg."""
+    import shutil
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        sys.exit("ffmpeg introuvable : pip install imageio-ffmpeg (ou installe ffmpeg)")
+
+
+def load_audio(path, sr_out=4000):
+    """Lit un WAV directement ; tout autre format (mp3, m4a, mp4...) via ffmpeg."""
+    if not path.lower().endswith(".wav"):
+        import shutil
+        import subprocess
+        raw = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", path, "-ac", "1", "-ar", str(sr_out),
+                              "-f", "f32le", "-"], capture_output=True, check=True).stdout
+        x = np.frombuffer(raw, dtype=np.float32).astype(np.float64)
+        return x - np.mean(x), sr_out
+    try:
+        import soundfile as sf
+        x, sr = sf.read(path, always_2d=True)
+        x = x.mean(axis=1)
+    except ImportError:
+        sr, x = wavfile.read(path)
+        x = x.astype(np.float64)
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+    x = x - np.mean(x)
+    if sr != sr_out:
+        fr = Fraction(sr_out, sr).limit_denominator(1000)
+        x = signal.resample_poly(x, fr.numerator, fr.denominator)
+    return x, sr_out
+
+
+def compute_spectrogram(x, sr, win_s=1.0, hop_s=0.25, notch=(), fmax=None, pad=2):
+    """STFT par blocs (memoire bornee meme pour des heures d'audio), coupee a fmax."""
+    nper = int(round(win_s * sr))
+    hop = int(round(hop_s * sr))
+    nfft = pad * nper
+    w = np.hanning(nper).astype(np.float32)
+    f = np.fft.rfftfreq(nfft, 1.0 / sr)
+    kmax = len(f) if fmax is None else min(len(f), int(np.searchsorted(f, fmax * 1.05)) + 2)
+    f = f[:kmax]
+    x = np.asarray(x, dtype=np.float32)
+    nfr = 1 + (len(x) - nper) // hop
+    L = np.empty((kmax, nfr), dtype=np.float32)
+    for s in range(0, nfr, 256):
+        e = min(nfr, s + 256)
+        idx = (np.arange(s, e) * hop)[:, None] + np.arange(nper)[None, :]
+        S = np.fft.rfft(x[idx] * w, n=nfft, axis=1)[:, :kmax]
+        L[:, s:e] = (10 * np.log10(np.abs(S) ** 2 + 1e-12)).T
+    t = (np.arange(nfr) * hop + nper / 2) / sr
+    # normalisation par frequence : retire les bourdonnements stationnaires
+    L -= np.median(L, axis=1, keepdims=True)
+    for fn in notch:
+        m = np.abs(f - fn) < 1.5
+        L[m, :] = np.minimum(L[m, :], 0)
+    return f, t, L
+
+
+def cmd_spectro(a):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    x, sr = load_audio(a.audio, a.sr)
+    f, t, L = compute_spectrogram(x, sr, a.win, a.hop, a.notch, fmax=a.fmax)
+    fi = (f >= a.fmin) & (f <= a.fmax)
+    ti = (t >= (a.tmin or 0)) & (t <= (a.tmax or t[-1]))
+    dur = t[ti][-1] - t[ti][0]
+    fig, ax = plt.subplots(figsize=(min(60, max(12, dur / 60)), 6))
+    ax.pcolormesh(t[ti], f[fi], L[np.ix_(fi, ti)], shading="auto", cmap="magma",
+                  vmin=0, vmax=np.percentile(L[np.ix_(fi, ti)], 99.7))
+    ax.set_xlabel("temps (s)")
+    ax.set_ylabel("frequence (Hz)")
+    ax.set_title(f"{os.path.basename(a.audio)} - cherche des courbes en S descendantes")
+    fig.tight_layout()
+    fig.savefig(a.output, dpi=110)
+    print(f"spectrogramme -> {a.output}  (resolution {f[1]-f[0]:.2f} Hz, {t[1]-t[0]:.2f} s)")
+
+
+# --------------------------------------------------------------------------- ridge
+def track_ridge(f, t, L, fmin, fmax, tmin, tmax, max_slope, penalty):
+    fi = (f >= fmin) & (f <= fmax)
+    ti = (t >= tmin) & (t <= tmax)
+    E = L[np.ix_(fi, ti)]
+    ff, tt = f[fi], t[ti]
+    df, dt = ff[1] - ff[0], tt[1] - tt[0]
+    k = max(1, int(math.ceil(max_slope * dt / df)))
+    F, T = E.shape
+    idx = np.arange(F)
+    acc = E[:, 0].copy()
+    back = np.zeros((F, T), dtype=np.int32)
+    for j in range(1, T):
+        best = np.full(F, -np.inf)
+        arg = np.zeros(F, dtype=np.int32)
+        for s in range(-k, k + 1):
+            sh = np.full(F, -np.inf)
+            if s >= 0:
+                sh[s:] = acc[:F - s] - penalty * abs(s)
+            else:
+                sh[:F + s] = acc[-s:] - penalty * abs(s)
+            m = sh > best
+            best[m] = sh[m]
+            arg[m] = (idx - s)[m]
+        acc = best + E[:, j]
+        back[:, j] = arg
+    path = np.zeros(T, dtype=np.int32)
+    path[-1] = int(np.argmax(acc))
+    for j in range(T - 1, 0, -1):
+        path[j - 1] = back[path[j], j]
+    # interpolation parabolique du pic
+    fout = np.empty(T)
+    snr = np.empty(T)
+    for j, i in enumerate(path):
+        y0 = E[i, j]
+        snr[j] = y0
+        if 0 < i < F - 1:
+            ym, yp = E[i - 1, j], E[i + 1, j]
+            den = ym - 2 * y0 + yp
+            d = 0.5 * (ym - yp) / den if den < 0 else 0.0
+            fout[j] = ff[i] + np.clip(d, -0.5, 0.5) * df
+        else:
+            fout[j] = ff[i]
+    return tt, fout, snr
+
+
+def cmd_extract(a):
+    x, sr = load_audio(a.audio, a.sr)
+    f, t, L = compute_spectrogram(x, sr, a.win, a.hop, a.notch, fmax=a.fmax)
+    tt, ff, snr = track_ridge(f, t, L, a.fmin, a.fmax, a.tmin, a.tmax, a.max_slope, a.penalty)
+    keep = snr >= a.min_db
+    df = pd.DataFrame({"t": tt, "f": ff, "snr_db": snr, "keep": keep})
+    df.attrs["duration"] = len(x) / sr
+    df.to_csv(a.output, index=False)
+    with open(a.output + ".meta.json", "w") as fh:
+        json.dump({"audio": a.audio, "duration": len(x) / sr}, fh)
+    print(f"{keep.sum()}/{len(keep)} points gardes (snr >= {a.min_db} dB) -> {a.output}")
+    if a.plot:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fi = (f >= a.fmin) & (f <= a.fmax)
+        ti = (t >= a.tmin) & (t <= a.tmax)
+        fig, ax = plt.subplots(figsize=(10, 5))
+        ax.pcolormesh(t[ti], f[fi], L[np.ix_(fi, ti)], shading="auto", cmap="magma", vmin=0)
+        ax.plot(tt[keep], ff[keep], "c.", ms=3)
+        ax.set_xlabel("temps (s)")
+        ax.set_ylabel("Hz")
+        fig.tight_layout()
+        fig.savefig(a.output.rsplit(".", 1)[0] + "_ridge.png", dpi=110)
+
+
+# --------------------------------------------------------------------------- fit
+def doppler_model(tr, f0, v, d, tc, c, n_iter=12):
+    """Trajectoire rectiligne a vitesse v, distance oblique minimale d,
+    instant d'EMISSION au point le plus proche tc. tr = instants de reception."""
+    te = tr - d / c
+    for _ in range(n_iter):  # retard de propagation (point fixe, contractant car v<c)
+        r = np.hypot(d, v * (te - tc))
+        te = tr - r / c
+    x = v * (te - tc)
+    r = np.hypot(d, x)
+    return f0 / (1.0 + (v / c) * x / r)
+
+
+def fit_pass(t, f, c, p_init=None):
+    fs = ndimage.median_filter(f, 9, mode="nearest")
+    fmax, fmin = np.percentile(fs, 97), np.percentile(fs, 3)
+    beta = np.clip((fmax - fmin) / (fmax + fmin), 0.05, 0.6)
+    v0 = beta * c
+    f00 = 2 * fmax * fmin / (fmax + fmin)
+    slope = np.gradient(ndimage.uniform_filter1d(fs, 9), t)
+    i = int(np.argmin(slope))
+    best = None
+    d_guess = -f00 * v0 ** 2 / (c * slope[i]) if slope[i] < 0 else 2000.0
+    starts = [[f00, v0, d0, t[i] - d0 / c]
+              for d0 in sorted({float(np.clip(d_guess, 100, 20000)), 300.0, 1000.0, 3000.0, 8000.0})]
+    if p_init is not None:
+        starts.insert(0, list(p_init))
+        f00 = p_init[0]
+    for p0 in starts:
+        lo = [0.5 * f00, 15.0, 30.0, t.min() - 600]
+        hi = [2.0 * f00, 320.0, 40000.0, t.max() + 600]
+        p0 = np.clip(p0, np.array(lo) + 1e-6, np.array(hi) - 1e-6)
+        try:
+            r = optimize.least_squares(lambda p: doppler_model(t, *p, c) - f, p0,
+                                       bounds=(lo, hi), loss="soft_l1", f_scale=0.5)
+        except Exception:
+            continue
+        if best is None or r.cost < best.cost:
+            best = r
+    p = best.x
+    res = doppler_model(t, *p, c) - f
+    return p, float(np.sqrt(np.mean(res ** 2)))
+
+
+def cmd_fit(a):
+    c = speed_of_sound(a.temp_c)
+    df = pd.read_csv(a.ridge)
+    df = df[df["keep"]] if "keep" in df else df
+    t, f = df["t"].to_numpy(), df["f"].to_numpy()
+    meta = {}
+    if os.path.exists(a.ridge + ".meta.json"):
+        meta = json.load(open(a.ridge + ".meta.json"))
+    (f0, v, d, tc), rms = fit_pass(t, f, c)
+    # retire les points aberrants (saut sur une harmonique, bruit) puis re-ajuste
+    res = np.abs(doppler_model(t, f0, v, d, tc, c) - f)
+    thr = max(a.outlier_hz, 4 * 1.4826 * np.median(res))
+    good = res < thr
+    print(f"{(~good).sum()} points aberrants retires (> {thr:.2f} Hz)")
+    t, f = t[good], f[good]
+    (f0, v, d, tc), rms = fit_pass(t, f, c)
+    out = dict(f0_hz=f0, v_ms=v, v_kt=v / KT, d_slant_m=d, t_cpa_emit_s=tc,
+               t_cpa_rx_s=tc + d / c, rms_hz=rms, c_ms=c, temp_c=a.temp_c,
+               duration_s=meta.get("duration", float(t.max())),
+               t=t.tolist(), f=f.tolist())
+    json.dump(out, open(a.output, "w"), indent=1)
+    print(f"f0={f0:.2f} Hz  vitesse={v:.1f} m/s ({v/KT:.0f} kt)  distance min={d:.0f} m  "
+          f"CPA recu a t={tc + d/c:.1f} s  residu={rms:.2f} Hz  -> {a.output}")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(9, 4))
+    ax.plot(t, f, ".", ms=3, label="mesure")
+    tm = np.linspace(t.min(), t.max(), 500)
+    ax.plot(tm, doppler_model(tm, f0, v, d, tc, c), "r-", label="modele")
+    ax.set_xlabel("temps (s)")
+    ax.set_ylabel("Hz")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(a.output.rsplit(".", 1)[0] + "_fit.png", dpi=110)
+
+
+# --------------------------------------------------------------------------- detection automatique
+def detect_candidates(f, t, L, c, a):
+    """Filtre adapte par gabarits Doppler. En frequence logarithmique, la forme d'une
+    courbe ne depend que de beta=v/c et tau=d/v : f0 n'est qu'un decalage vertical.
+    Chaque gabarit est donc correle a tout le spectrogramme d'un coup par FFT 2D."""
+    import scipy.fft as sfft
+    ds = max(1, int(round(a.det_hop / (t[1] - t[0]))))
+    T2 = L.shape[1] // ds
+    Ld = L[:, :T2 * ds].reshape(L.shape[0], T2, ds).mean(axis=2)
+    td = t[:T2 * ds].reshape(T2, ds).mean(axis=1)
+    hop = td[1] - td[0]
+    lstep = a.log_step
+    lf = np.arange(np.log(a.fmin), np.log(a.fmax), lstep)
+    fi = np.clip(np.interp(np.exp(lf), f, np.arange(len(f))), 0, len(f) - 1.001)
+    i0 = np.floor(fi).astype(int)
+    w = (fi - i0)[:, None]
+    E = Ld[i0] * (1 - w) + Ld[i0 + 1] * w
+    E = E - np.median(E, axis=0, keepdims=True)    # retire les bruits large bande (vent, voitures, chocs)
+    E = E / (1.4826 * np.median(np.abs(E), axis=1, keepdims=True) + 1e-6)
+    E = ndimage.gaussian_filter1d(np.clip(E, -2, 5), 1.0, axis=0)
+    E = (E - E.mean()).astype(np.float32)
+
+    templates = []
+    for b in np.arange(a.beta_min, a.beta_max + 1e-9, a.beta_step):
+        for tau in np.geomspace(a.tau_min, a.tau_max, a.n_tau):
+            v, d = b * c, tau * b * c
+            span = float(np.clip(3.5 * tau, 25, 150))
+            kk = np.arange(-int(span / hop), int(span / hop) + 1)
+            g = doppler_model(kk * hop, 1.0, v, d, -d / c, c)
+            dl = np.round(np.log(g) / lstep).astype(int)
+            templates.append((float(b), float(tau), kk, dl))
+    F, T = E.shape
+    H = max(dl.max() - dl.min() + 1 for *_, dl in templates)
+    W = max(len(kk) for _, _, kk, _ in templates)
+    P, Q = sfft.next_fast_len(F + H), sfft.next_fast_len(T + W)
+    FE = sfft.rfft2(E, s=(P, Q), workers=-1)
+    Zbest = np.full((F, T), -np.inf, dtype=np.float32)
+    Tbest = np.zeros((F, T), dtype=np.int16)
+    for n, (b, tau, kk, dl) in enumerate(templates):
+        Tm = np.zeros((P, Q), dtype=np.float32)
+        Tm[dl % P, kk % Q] = 1.0
+        S = sfft.irfft2(FE * np.conj(sfft.rfft2(Tm, workers=-1)), s=(P, Q), workers=-1)[:F, :T] / len(kk)
+        med = np.median(S)
+        Z = (S - med) / (1.4826 * np.median(np.abs(S - med)) + 1e-9)
+        m = Z > Zbest
+        Zbest[m] = Z[m]
+        Tbest[m] = n
+    mx = ndimage.maximum_filter(Zbest, size=(max(3, int(0.08 / lstep)), max(3, int(a.min_sep / hop))))
+    pk = np.argwhere((Zbest == mx) & (Zbest > a.z_thresh))
+    pk = pk[np.argsort(-Zbest[pk[:, 0], pk[:, 1]])][: a.max_candidates]
+    dets = []
+    for i, j in pk:
+        b, tau, _, _ = templates[Tbest[i, j]]
+        dets.append(dict(z=float(Zbest[i, j]), f0=float(np.exp(lf[i])), beta=b, tau=tau, t_rx=float(td[j])))
+    return dets, (lf, td, Zbest)
+
+
+def guided_extract(f, t, L, fn, tmin, tmax, tol):
+    """Suit la crete dans un couloir etroit autour d'une courbe predite (evite les harmoniques)."""
+    ti = np.where((t >= tmin) & (t <= tmax))[0]
+    fp = fn(t[ti])
+    df = f[1] - f[0]
+    lo = np.clip(np.floor(fp * (1 - tol) / df).astype(int), 1, len(f) - 2)
+    hi = np.clip(np.ceil(fp * (1 + tol) / df).astype(int), 1, len(f) - 2)
+    ff = np.full(len(ti), np.nan)
+    snr = np.full(len(ti), -np.inf)
+    for n, j in enumerate(ti):
+        if hi[n] <= lo[n]:
+            continue
+        i = lo[n] + int(np.argmax(L[lo[n]:hi[n] + 1, j]))
+        y0, ym, yp = L[i, j], L[i - 1, j], L[i + 1, j]
+        den = ym - 2 * y0 + yp
+        dd = 0.5 * (ym - yp) / den if den < 0 else 0.0
+        ff[n] = f[i] + np.clip(dd, -0.5, 0.5) * df
+        snr[n] = y0
+    return t[ti], ff, snr
+
+
+def refine_detection(det, f, t, L, c, a, dur):
+    v = det["beta"] * c
+    d = det["tau"] * v
+    p = np.array([det["f0"], v, d, det["t_rx"] - d / c])
+    half = float(np.clip(5 * det["tau"], 40, 200))
+    tmin, tmax = max(0.0, det["t_rx"] - half), min(dur, det["t_rx"] + half)
+    for tol in (0.04, 0.02, 0.012):
+        tt, ff, snr = guided_extract(f, t, L, lambda q: doppler_model(q, *p, c), tmin, tmax, tol)
+        keep = snr >= a.min_db
+        if keep.sum() < a.min_points:
+            return None
+        p, _ = fit_pass(tt[keep], ff[keep], c, p_init=p)
+        res = np.abs(doppler_model(tt, *p, c) - ff)
+        good = keep & (res < max(a.outlier_hz, 4 * 1.4826 * np.median(res[keep])))
+        if good.sum() < a.min_points:
+            return None
+        p, rms = fit_pass(tt[good], ff[good], c, p_init=p)
+    f0, v, d, tc = p
+    beta = v / c
+    span = ff[good].max() - ff[good].min()
+    if rms > a.max_rms or span < 0.3 * (f0 / (1 - beta) - f0 / (1 + beta)):
+        return None
+    return dict(f0_hz=f0, v_ms=v, v_kt=v / KT, d_slant_m=d, t_cpa_emit_s=tc, t_cpa_rx_s=tc + d / c,
+                rms_hz=rms, n_points=int(good.sum()), z=det["z"], c_ms=c, duration_s=dur,
+                t=tt[good].tolist(), f=ff[good].tolist())
+
+
+def _curve_vals(r, f, t, L, scale=1.0, tt=None):
+    tt = np.asarray(r["t"]) if tt is None else tt
+    fm = doppler_model(tt, r["f0_hz"], r["v_ms"], r["d_slant_m"], r["t_cpa_emit_s"], r["c_ms"]) * scale
+    j = np.clip(np.searchsorted(t, tt), 0, len(t) - 1)
+    i = np.clip(np.round(fm / (f[1] - f[0])).astype(int), 0, len(f) - 1)
+    return L[i, j]
+
+
+def curve_contrast(r, f, t, L):
+    """Energie mediane (dB) sur la courbe moins celle de courbes temoins decalees en frequence."""
+    on = np.median(_curve_vals(r, f, t, L))
+    off = np.mean([np.median(_curve_vals(r, f, t, L, 1 + s)) for s in (-0.08, -0.06, -0.04, 0.04, 0.06, 0.08)])
+    return float(on - off)
+
+
+def mask_pass(r, f, t, L):
+    tt = np.asarray(r["t"])
+    tw = t[(t >= tt.min() - 30) & (t <= tt.max() + 30)]
+    j = np.searchsorted(t, tw)
+    fm = doppler_model(tw, r["f0_hz"], r["v_ms"], r["d_slant_m"], r["t_cpa_emit_s"], r["c_ms"])
+    for ratio in (1 / 3, 1 / 2, 2 / 3, 1, 3 / 2, 2, 5 / 2, 3, 4, 5):
+        lo = np.floor(fm * ratio * 0.975 / (f[1] - f[0])).astype(int)
+        hi = np.ceil(fm * ratio * 1.025 / (f[1] - f[0])).astype(int)
+        for jj, a0, b0 in zip(j, lo, hi):
+            if a0 < len(f):
+                L[a0:min(b0 + 1, len(f)), jj] = np.minimum(L[a0:min(b0 + 1, len(f)), jj], 0)
+
+
+def cmd_detect(a):
+    c = speed_of_sound(a.temp_c)
+    x, sr = load_audio(a.audio, a.sr)
+    dur = len(x) / sr
+    print(f"audio : {dur/60:.1f} min ; spectrogramme...")
+    f, t, L = compute_spectrogram(x, sr, a.win, a.hop, a.notch, fmax=a.fmax * 1.6)
+    print("recherche des courbes Doppler (filtre adapte)...")
+    dets, _ = detect_candidates(f, t, L, c, a)
+    print(f"{len(dets)} candidats bruts ; verification par ajustement du modele...")
+    # traitement du plus fort au plus faible ; chaque passage accepte est efface du
+    # spectrogramme (avec ses harmoniques) pour ne pas etre re-detecte en morceaux
+    Lw = L.copy()
+    kept = []
+    for det in sorted(dets, key=lambda d: -d["z"]):
+        r = refine_detection(det, f, t, Lw, c, a, dur)
+        if not r:
+            continue
+        r["contrast_db"] = curve_contrast(r, f, t, Lw)
+        if r["contrast_db"] < a.min_contrast:
+            continue
+        r["quality"] = r["contrast_db"] * np.sqrt(r["n_points"]) / (r["rms_hz"] + 0.3)
+        kept.append(r)
+        mask_pass(r, f, t, Lw)
+    kept.sort(key=lambda r: r["t_cpa_rx_s"])
+    os.makedirs(a.outdir, exist_ok=True)
+    paths = []
+    print(f"\n{len(kept)} passage(s) d'avion detecte(s) :")
+    for n, r in enumerate(kept, 1):
+        r["temp_c"] = a.temp_c
+        pth = os.path.join(a.outdir, f"pass_{n:02d}.json")
+        json.dump(r, open(pth, "w"), indent=1)
+        paths.append(pth)
+        print(f"  P{n:02d}  CPA t={r['t_cpa_rx_s']:7.1f} s  f0={r['f0_hz']:6.1f} Hz  v={r['v_ms']:5.1f} m/s "
+              f"({r['v_kt']:3.0f} kt)  d={r['d_slant_m']:6.0f} m  residu={r['rms_hz']:.2f} Hz  "
+              f"contraste={r['contrast_db']:.1f} dB  -> {pth}")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fi = (f >= a.fmin) & (f <= a.fmax)
+    fig, ax = plt.subplots(figsize=(min(60, max(12, dur / 60)), 6))
+    ax.pcolormesh(t, f[fi], L[fi], shading="auto", cmap="magma", vmin=0,
+                  vmax=np.percentile(L[fi], 99.7))
+    for n, r in enumerate(kept, 1):
+        tm = np.asarray(r["t"])
+        ax.plot(tm, doppler_model(tm, r["f0_hz"], r["v_ms"], r["d_slant_m"], r["t_cpa_emit_s"], c), "c--", lw=0.8, alpha=0.7)
+        ax.text(r["t_cpa_rx_s"], r["f0_hz"] * 1.08, f"P{n:02d}", color="c", fontsize=9)
+    ax.set_xlabel("temps (s)")
+    ax.set_ylabel("Hz")
+    fig.tight_layout()
+    fig.savefig(os.path.join(a.outdir, "detections.png"), dpi=110)
+    print(f"apercu -> {os.path.join(a.outdir, 'detections.png')}")
+    return paths, kept
+
+
+def cmd_auto(a):
+    paths, kept = cmd_detect(a)
+    if not (a.tracks and a.start):
+        print("\n(ajoute --tracks et --start pour enchainer sur la localisation)")
+        return
+    if len(paths) == 0:
+        sys.exit("aucun passage detecte : baisse --z-thresh ou verifie l'audio")
+    order = sorted(range(len(kept)), key=lambda i: -kept[i]["quality"])[: a.use]
+    a.passes = [paths[i] for i in sorted(order)]
+    if len(a.passes) < 2:
+        print("! un seul passage : il restera une ambiguite miroir")
+    print(f"\nlocalisation avec {', '.join(os.path.basename(p) for p in a.passes)}\n")
+    cmd_locate(a)
+
+
+# --------------------------------------------------------------------------- traces ADS-B
+def _pick(cols, *names):
+    for n in names:
+        if n in cols:
+            return n
+    return None
+
+
+def merge_altitudes(out, geoid_n=0.0):
+    """Altitude finale (m, ~ niveau de la mer) : GPS quand elle existe ; sinon barometrique
+    corrigee de l'ecart baro-GPS observe (par avion, sinon mediane de tous les avions :
+    cet ecart vient surtout de la meteo du jour, commune a la region)."""
+    both = out["geo"].notna() & out["baro"].notna()
+    has_geo = out["geo"].notna().any()
+    off = (out["geo"] - out["baro"])[both]
+    per = off.groupby(out.loc[both, "icao"]).median()
+    glob = float(per.median()) if len(per) else 0.0
+    corr = out["icao"].map(per).fillna(glob)
+    alt = out["geo"].where(out["geo"].notna(), out["baro"] + corr)
+    if has_geo:
+        alt = alt - geoid_n            # hauteur ellipsoidale -> altitude (meme reference que le relief)
+    n = len(out)
+    if n:
+        print(f"altitude : {100 * out['geo'].notna().mean():.0f} % des points avec GPS"
+              + (f", ecart baro-GPS median {-glob:+.0f} m (corrige)" if len(per) else "")
+              + (f", ondulation du geoide {geoid_n:+.0f} m" if has_geo and geoid_n else "")
+              + ("" if has_geo else " -> barometrique seule (non corrigee)"))
+    out = out.assign(alt=alt)
+    return out.dropna(subset=["alt"])
+
+
+# avions a helice et helicopteres (codes OACI) : ce sont eux qui emettent une raie tonale nette
+PROP_TYPES = set("""PC12 PC6T PC7 PC9 PC21 B350 B190 BE20 BE30 BE9L BE9T BE10 BE99 BE19 BE23 BE24 BE33 BE35 BE36
+BE55 BE58 BE60 BE76 BE77 BE95 C208 C425 C441 C406 C404 C402 C414 C421 C340 C310 C303 C150 C152 C162 C170 C172
+C175 C177 C180 C182 C185 C195 C205 C206 C207 C210 C72R C77R C82R P210 T206 T210 DHC2 DHC3 DH2T DH3T DHC6 DHC7
+DH8A DH8B DH8C DH8D AT43 AT45 AT72 AT73 AT75 AT76 AT3T AT5T AT6T AT8T SF34 SW4 E120 JS31 JS32 JS41 D328 F27 F50
+SB20 P180 PAY1 PAY2 PAY3 PAY4 PA42 PA31 PA34 PA44 PA23 PA27 PA30 PA32 PA46 P46T PA28 P28A P28B P28R P28T PA24
+PA18 PA22 PA20 PA38 TBM7 TBM8 TBM9 M600 MU2 AC90 AC95 AC11 AC50 AC6L AC68 KODI EPIC C27J C130 CN35 C212 BN2P
+BN2T TRIS GA8 SR20 SR22 S22T DA40 DA42 DA62 DA20 M20P M20T RV6 RV7 RV8 RV10 RV14 AA5 AA1 LA4 COL3 COL4 LNC2 LNC4
+CH7A CH7B AEST T6 T34 G2CA AN26 AN28 L188 E110 C337 P68 BE18 DC3 C46 S2T CL2T CL415 TEX2 PC24X
+R22 R44 R66 B06 B06T B407 B412 B429 B430 B505 EC20 EC25 EC30 EC35 EC45 EC55 EC75 EC130 AS50 AS55 AS65 AS32 A109
+A119 A139 A169 A189 S76 S92 H60 UH1 H500 MD52 MD60 B47G EN28 EN48 H269 S300 BK17""".split())
+
+
+def load_tracks(path, t0=None, t1=None, bbox=None, types=None, geoid_n=0.0, gs_range=None, max_alt=None):
+    """Lecture par blocs (fichiers de plusieurs Go) avec filtres appliques au vol :
+    fenetre temporelle, zone, types, et si fournis vitesse sol (m/s) et altitude max (m)."""
+    cols = set(pd.read_csv(path, nrows=0).columns)
+    parts, meta, index = [], {}, {}
+    for df in pd.read_csv(path, chunksize=2_000_000, low_memory=False):
+        out = _norm_chunk(df, cols, path)
+        if t0 is not None:
+            out = out[(out.t >= t0) & (out.t <= t1)]
+        if bbox:
+            la1, lo1, la2, lo2 = bbox
+            out = out[(out.lat >= min(la1, la2)) & (out.lat <= max(la1, la2)) &
+                      (out.lon >= min(lo1, lo2)) & (out.lon <= max(lo1, lo2))]
+        if gs_range:
+            out = out[out.gs.isna() | ((out.gs >= gs_range[0]) & (out.gs <= gs_range[1]))]
+        if max_alt:
+            low = np.fmin(out.geo.to_numpy(), out.baro.to_numpy())
+            out = out[np.isnan(low) | (low <= max_alt)]
+        if types == "props":   # types inconnus gardes (souvent des petits avions)
+            ty = out["type"].fillna("").str.upper()
+            out = out[ty.isin(PROP_TYPES) | ty.isin(["", "NAN"])]
+        elif types:
+            out = out[out["type"].str.upper().isin([x.upper() for x in types])]
+        # compaction memoire : un code entier par avion, indicatif/type gardes une seule fois
+        for icao, cs, ty in zip(out["icao"], out["callsign"], out["type"]):
+            m = meta.setdefault(icao, ["", ""])
+            if not m[0] and isinstance(cs, str) and cs and cs.lower() != "nan":
+                m[0] = cs
+            if not m[1] and isinstance(ty, str) and ty and ty.lower() != "nan":
+                m[1] = ty
+        codes = out["icao"].map(lambda k: index.setdefault(k, len(index))).astype(np.int32)
+        parts.append(pd.DataFrame({"t": out["t"].to_numpy(), "code": codes.to_numpy(),
+                                   **{c: out[c].to_numpy(np.float32) for c in ("lat", "lon", "geo", "baro", "gs", "trk")}}))
+    out = pd.concat(parts, ignore_index=True)
+    del parts
+    names = {v: k for k, v in index.items()}
+    out["icao"] = out["code"].map(names)
+    return _finish_tracks(out, meta, geoid_n)
+
+
+def _norm_chunk(df, cols, path):
+    ct = _pick(cols, "time", "timestamp", "t", "ts")
+    ci = _pick(cols, "icao24", "icao", "hex", "aircraft_id", "fr24_id")
+    cla, clo = _pick(cols, "lat", "latitude"), _pick(cols, "lon", "lng", "longitude")
+    if not all([ct, ci, cla, clo]):
+        sys.exit(f"colonnes introuvables dans {path} : besoin de time, icao24, lat, lon")
+    if np.issubdtype(df[ct].dtype, np.number):
+        tt = df[ct].astype(float).to_numpy()
+        if np.nanmedian(tt) > 1e12:
+            tt = tt / 1000.0
+    else:
+        tt = pd.to_datetime(df[ct], utc=True).astype("int64").to_numpy() / 1e9
+    out = pd.DataFrame({"t": tt, "icao": df[ci].astype(str).str.lower(),
+                        "lat": df[cla].astype(float), "lon": df[clo].astype(float)})
+    # altitude : GPS/geometrique (ellipsoide WGS84) en priorite, barometrique en secours
+    num = lambda c: pd.to_numeric(df[c], errors="coerce")
+    if (c := _pick(cols, "alt_geom_m", "geoaltitude", "geo_altitude")):
+        out["geo"] = num(c)
+    elif (c := _pick(cols, "alt_geom_ft", "alt_geom")):
+        out["geo"] = num(c) * FT
+    else:
+        out["geo"] = np.nan
+    if (c := _pick(cols, "alt_baro_m", "baroaltitude", "baro_altitude", "alt_m")):
+        out["baro"] = num(c)
+    elif (c := _pick(cols, "alt_baro_ft", "alt_ft", "altitude", "alt_baro")):
+        out["baro"] = num(c) * FT
+    else:
+        out["baro"] = np.nan
+    if out["geo"].isna().all() and out["baro"].isna().all():
+        sys.exit("colonne d'altitude introuvable (alt_geom_ft, geoaltitude, alt_baro_ft, baroaltitude, alt_ft...)")
+    # vitesse sol
+    if (c := _pick(cols, "gs_ms", "velocity")):
+        out["gs"] = pd.to_numeric(df[c], errors="coerce")
+    elif (c := _pick(cols, "gs_kt", "gs", "ground_speed", "groundspeed", "speed")):
+        out["gs"] = pd.to_numeric(df[c], errors="coerce") * KT
+    else:
+        out["gs"] = np.nan
+    c = _pick(cols, "track_deg", "track", "true_track", "heading", "direction")
+    out["trk"] = pd.to_numeric(df[c], errors="coerce") if c else np.nan
+    c = _pick(cols, "callsign", "flight")
+    out["callsign"] = df[c].fillna("").astype(str).str.strip() if c else ""
+    c = _pick(cols, "type", "aircraft_type", "typecode", "t")
+    out["type"] = df[c].fillna("").astype(str) if (c and c != ct) else ""
+    return out.dropna(subset=["t", "lat", "lon"])
+
+
+def _finish_tracks(out, meta, geoid_n):
+    out = merge_altitudes(out, geoid_n)
+    tracks = []
+    for icao, g in out.groupby("icao"):
+        g = g.sort_values("t").drop_duplicates("t")
+        if len(g) >= 3:
+            tr = Track(icao, g)
+            tr.callsign, tr.type = meta.get(icao, ["", ""])
+            tracks.append(tr)
+    return tracks
+
+
+class Track:
+    def __init__(self, icao, g):
+        self.icao = icao
+        self.callsign, self.type = "", ""
+        self.t = g["t"].to_numpy(float)
+        self.lat = g["lat"].to_numpy(float)
+        self.lon = g["lon"].to_numpy(float)
+        self.alt = g["alt"].to_numpy(float)
+        # vitesse/cap : ADS-B si dispo, sinon derive des positions
+        x, y = to_enu(self.lat, self.lon, self.lat[0], self.lon[0])
+        vx_d, vy_d = np.gradient(x, self.t), np.gradient(y, self.t)
+        gs = np.array(g["gs"], dtype=float)
+        trk = np.array(g["trk"], dtype=float)
+        bad = ~np.isfinite(gs) | ~np.isfinite(trk)
+        gs[bad] = np.hypot(vx_d, vy_d)[bad]
+        trk[bad] = np.degrees(np.arctan2(vx_d, vy_d))[bad] % 360
+        self.gs = gs
+        self.trk_u = np.degrees(np.unwrap(np.radians(trk)))
+        self.vz = np.gradient(self.alt, self.t)
+
+    def valid(self, tq, max_gap=90.0):
+        tq = np.asarray(tq)
+        n = len(self.t)
+        i = np.clip(np.searchsorted(self.t, tq, side="right"), 1, n - 1)
+        return (tq >= self.t[0]) & (tq <= self.t[-1]) & (self.t[i] - self.t[i - 1] <= max_gap)
+
+    def state(self, tq):
+        ip = lambda y: np.interp(tq, self.t, y)
+        return ip(self.lat), ip(self.lon), ip(self.alt), ip(self.gs), ip(self.trk_u) % 360
+
+    def enu(self, lat0, lon0, ground):
+        x, y = to_enu(self.lat, self.lon, lat0, lon0)
+        return x, y, self.alt - ground
+
+
+def to_enu(lat, lon, lat0, lon0):
+    x = R_EARTH * np.cos(np.radians(lat0)) * np.radians(np.asarray(lon) - lon0)
+    y = R_EARTH * np.radians(np.asarray(lat) - lat0)
+    return x, y
+
+
+def from_enu(x, y, lat0, lon0):
+    lat = lat0 + np.degrees(np.asarray(y) / R_EARTH)
+    lon = lon0 + np.degrees(np.asarray(x) / (R_EARTH * np.cos(np.radians(lat0))))
+    return lat, lon
+
+
+def latlon_xyz(lat, lon):
+    la, lo = np.radians(lat), np.radians(lon)
+    return np.c_[R_EARTH * np.cos(la) * np.cos(lo), R_EARTH * np.cos(la) * np.sin(lo), R_EARTH * np.sin(la)]
+
+
+# --------------------------------------------------------------------------- locate
+def predict_rms(ev, tr, Ox, Oy, t_abs, lat0, lon0, ground, c, max_pts=80):
+    """RMS (Hz) entre la courbe mesuree et la courbe predite pour chaque observateur."""
+    t = np.asarray(ev["t"])
+    f = np.asarray(ev["f"])
+    if len(t) > max_pts:
+        sel = np.linspace(0, len(t) - 1, max_pts).astype(int)
+        t, f = t[sel], f[sel]
+    px, py, pz = tr.enu(lat0, lon0, ground)
+    trk = np.radians(tr.trk_u)
+    vx_t, vy_t = tr.gs * np.sin(trk), tr.gs * np.cos(trk)
+    t_abs = np.atleast_1d(np.asarray(t_abs, dtype=float))
+    tq = t_abs[:, None] + t[None, :]              # (1 ou N, M) instants de reception
+    Ox, Oy = Ox[:, None], Oy[:, None]             # (N,1)
+    ip = lambda tt, y: np.interp(tt, tr.t, y)
+    te = np.broadcast_to(tq, (Ox.shape[0], len(t))).copy()
+    for _ in range(8):
+        dx, dy, dz = Ox - ip(te, px), Oy - ip(te, py), -ip(te, pz)
+        te = tq - np.sqrt(dx * dx + dy * dy + dz * dz) / c
+    dx, dy, dz = Ox - ip(te, px), Oy - ip(te, py), -ip(te, pz)
+    r = np.sqrt(dx * dx + dy * dy + dz * dz)
+    vr = (ip(te, vx_t) * dx + ip(te, vy_t) * dy + ip(te, tr.vz) * dz) / r  # >0 : s'approche
+    g = c / (c - vr)
+    f0 = (g * f).sum(1) / (g * g).sum(1)
+    rms = np.sqrt(np.mean((f[None, :] - f0[:, None] * g) ** 2, axis=1))
+    ok = tr.valid(te).mean(axis=1) > 0.8
+    return np.where(ok, rms, np.inf), f0
+
+
+def refine(cand, events, tracks, t_start, a):
+    lat0, lon0, off0, ks = cand["lat"], cand["lon"], cand["offset"], cand["tracks"]
+    ground = cand.get("ground", 0.0)
+    c = events[0]["c_ms"]
+
+    def total(Ox, Oy, off):
+        acc = np.zeros(len(Ox))
+        for ev, k in zip(events, ks):
+            rms, _ = predict_rms(ev, tracks[k], Ox, Oy, t_start + off, lat0, lon0, ground, c)
+            acc += rms ** 2
+        return np.sqrt(acc / len(events))
+
+    best = (np.inf, 0, 0, off0)
+    # passe grossiere
+    g = np.arange(-a.refine_km * 1000, a.refine_km * 1000 + 1, a.refine_step)
+    X, Y = np.meshgrid(g, g)
+    X, Y = X.ravel(), Y.ravel()
+    step_t = 3.0
+    for off in off0 + np.array([-step_t, 0, step_t]):
+        s = total(X, Y, off)
+        i = int(np.argmin(s))
+        if s[i] < best[0]:
+            best = (s[i], X[i], Y[i], off)
+    # passe fine (position + decalage temporel)
+    g = np.arange(-2 * a.refine_step, 2 * a.refine_step + 1, a.refine_step / 8)
+    X, Y = np.meshgrid(g, g)
+    X, Y = X.ravel() + best[1], Y.ravel() + best[2]
+    off_c = best[3]
+    for off in off_c + np.arange(-step_t, step_t + 0.01, 1.0):
+        s = total(X, Y, off)
+        i = int(np.argmin(s))
+        if s[i] < best[0]:
+            best = (s[i], X[i], Y[i], off)
+    la, lo = from_enu(best[1], best[2], lat0, lon0)
+    return dict(score_hz=float(best[0]), lat=float(la), lon=float(lo), offset=float(best[3]), tracks=ks,
+                ground=float(ground))
+
+
+def silence_check(res, events, tracks, t_start, a):
+    """Avions plus proches que les passages detectes mais absents de l'audio."""
+    dur = max(ev["duration_s"] for ev in events)
+    dmin_ev = min(ev["d_slant_m"] for ev in events)
+    t0 = t_start + res["offset"]
+    tq = np.arange(t0, t0 + dur, 5.0)
+    used = {tracks[k].icao for k in res["tracks"]}
+    loud = []
+    for tr in tracks:
+        if tr.icao in used:
+            continue
+        m = tr.valid(tq)
+        if not m.any():
+            continue
+        x, y, z = tr.enu(res["lat"], res["lon"], res["ground"])
+        px, py, pz = (np.interp(tq[m], tr.t, q) for q in (x, y, z))
+        dmin = np.sqrt(px ** 2 + py ** 2 + pz ** 2).min()
+        if dmin < dmin_ev * a.silence_factor:
+            loud.append(f"{tr.icao}/{tr.callsign or '?'}@{dmin:.0f}m")
+    return loud
+
+
+def fetch_elevations(lats, lons):
+    """Altitude du sol (m) via l'API Open-Meteo (Copernicus DEM GLO-90, 90 m). None si hors ligne."""
+    import urllib.request
+    out = []
+    for i in range(0, len(lats), 100):
+        la = ",".join(f"{v:.5f}" for v in lats[i:i + 100])
+        lo = ",".join(f"{v:.5f}" for v in lons[i:i + 100])
+        url = f"https://api.open-meteo.com/v1/elevation?latitude={la}&longitude={lo}"
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=20) as r:
+                    out += json.load(r)["elevation"]
+                break
+            except Exception as e:
+                if attempt < 2 and "429" in str(e):   # limite de debit : on patiente puis on reessaie
+                    import time
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                print(f"! altitude du sol indisponible ({e}) : sol = 0 m (ou passe --ground-elev)")
+                return None
+    return np.array(out, dtype=float)
+
+
+def event_candidates(ev, tracks, t_start, a):
+    """Pour chaque avion et chaque instant ou sa vitesse colle au passage, les 2 points du sol
+    (de part et d'autre de sa route) a la bonne distance, avec l'heure de debut correspondante."""
+    c, d, v, tce = ev["c_ms"], ev["d_slant_m"], ev["v_ms"], ev["t_cpa_emit_s"]
+    lo_t, hi_t = t_start - a.start_uncert + tce, t_start + a.start_uncert + tce
+    g0 = a.ground_elev or 0.0
+    out = {"lat": [], "lon": [], "off": [], "k": []}
+    for k, tr in enumerate(tracks):
+        t0, t1 = max(tr.t[0], lo_t), min(tr.t[-1], hi_t)
+        if t1 < t0 or not np.any(np.abs(tr.gs - v) < a.speed_tol * v):
+            continue
+        te = np.arange(t0, t1 + a.offset_step / 2, a.offset_step)
+        lat, lon, alt, gs, trk = tr.state(te)
+        h = alt - g0
+        m = tr.valid(te) & (np.abs(gs - v) < a.speed_tol * v) & (h < d * (1 + a.dist_tol)) & (h > -50)
+        if not m.any():
+            continue
+        s = np.sqrt(np.maximum(d * d - h[m] ** 2, 0.0))
+        for side in (90.0, -90.0):
+            b = np.radians(trk[m] + side)
+            out["lat"].append(lat[m] + np.degrees(s * np.cos(b) / R_EARTH))
+            out["lon"].append(lon[m] + np.degrees(s * np.sin(b) / (R_EARTH * np.cos(np.radians(lat[m])))))
+            out["off"].append(te[m] - tce - t_start)
+            out["k"].append(np.full(int(m.sum()), k))
+    return {key: (np.concatenate(v_) if v_ else np.array([])) for key, v_ in out.items()}
+
+
+def broadband_envelope(path, sr=4000):
+    """Niveau large bande (300-1800 Hz) de l'audio, en dB relatifs, toutes les 0,5 s."""
+    x, sr = load_audio(path, sr)
+    f, t, L = compute_spectrogram(x, sr, 1.0, 0.5, fmax=1900)
+    env = np.median(L[(f > 300) & (f < 1800)], axis=0)
+    return t, np.convolve(env, np.ones(9) / 9, "same")
+
+
+def broadband_check(results, a, t_start, dur, c):
+    """Controle independant des raies : les avions (jets compris) passes pres du candidat
+    doivent coincider avec des bouffees de bruit large bande dans l'audio. Renvoie un score z
+    (ecart au niveau obtenu en decalant les passages au hasard dans le temps)."""
+    t_env, env = broadband_envelope(a.audio)
+    boxes = [(r["lat"] - 0.06, r["lat"] + 0.06, r["lon"] - 0.08, r["lon"] + 0.08,
+              t_start + r["offset"] - 120, t_start + r["offset"] + dur + 120) for r in results]
+    cols = set(pd.read_csv(a.tracks, nrows=0).columns)
+    parts = []
+    for df in pd.read_csv(a.tracks, chunksize=2_000_000, low_memory=False):
+        out = _norm_chunk(df, cols, a.tracks)
+        m = np.zeros(len(out), bool)
+        for la1, la2, lo1, lo2, t1, t2 in boxes:
+            m |= (out.lat.between(la1, la2) & out.lon.between(lo1, lo2) & out.t.between(t1, t2)).to_numpy()
+        parts.append(out[m])
+    near = pd.concat(parts)
+    near["alt"] = near["geo"].fillna(near["baro"])
+    rng = np.random.default_rng(0)
+    for r in results:
+        t0 = t_start + r["offset"]
+        g = near[near.t.between(t0 - 120, t0 + dur + 120) & ~near.icao.isin(r.get("icaos", []))]
+        x, y = to_enu(g.lat.to_numpy(), g.lon.to_numpy(), r["lat"], r["lon"])
+        sl = np.sqrt(x ** 2 + y ** 2 + (g.alt.to_numpy() - r["ground"]) ** 2)
+        g = g.assign(sl=sl)
+        arr = [row.t - t0 + row.sl / c for _, row in g.loc[g.groupby("icao").sl.idxmin()].iterrows()
+               if row.sl < a.bb_radius] if len(g) else []
+        arr = [v for v in arr if 0 <= v <= dur]
+        if len(arr) < a.bb_min:          # trop peu d'avions pour un test significatif
+            r["bb_z"], r["bb_n"] = 0.0, 0
+            continue
+        def level(times):
+            m = np.zeros(len(t_env), bool)
+            for tj in times:
+                m |= np.abs(t_env - tj) < 15
+            return env[m].mean()
+        ctrl = [level([(v + sh) % dur for v in arr]) for sh in rng.uniform(60, dur - 60, 200)]
+        r["bb_z"] = float((level(arr) - np.mean(ctrl)) / (np.std(ctrl) + 1e-6))
+        r["bb_n"] = len(arr)
+
+
+def prescore(cands, events, tracks, t_start):
+    """Classement rapide : residu des courbes au point de l'hypothese, sans affinage.
+    Calcul groupe par avion et par case de ~20 km pour rester vectorise."""
+    print(f"pre-classement rapide de {len(cands)} hypotheses...")
+    c = events[0]["c_ms"]
+    score = np.zeros(len(cands))
+    lat = np.array([r["lat"] for r in cands])
+    lon = np.array([r["lon"] for r in cands])
+    off = np.array([r["offset"] for r in cands])
+    for e, ev in enumerate(events):
+        ks = np.array([r["tracks"][e] for r in cands])
+        key = pd.DataFrame({"k": ks, "a": np.round(lat * 5), "b": np.round(lon * 5)})
+        for _, idx in key.groupby(["k", "a", "b"]).indices.items():
+            lat0, lon0 = lat[idx[0]], lon[idx[0]]
+            x, y = to_enu(lat[idx], lon[idx], lat0, lon0)
+            rms, _ = predict_rms(ev, tracks[ks[idx[0]]], np.asarray(x), np.asarray(y), t_start + off[idx],
+                                 lat0, lon0, 0.0, c, max_pts=40)
+            score[idx] += rms ** 2
+    order = np.argsort(score)
+    return [cands[i] for i in order if np.isfinite(score[i])]
+
+
+def cmd_locate(a):
+    events = [json.load(open(p)) for p in a.passes]
+    c = speed_of_sound(a.temp_c)
+    for ev in events:
+        if abs(ev["c_ms"] - c) > 0.5:
+            print(f"! attention : le fit a utilise c={ev['c_ms']:.1f} m/s, locate utilise {c:.1f}")
+        ev["c_ms"] = c
+    t_start = parse_time(a.start)
+    dur = max(ev["duration_s"] for ev in events)
+    bbox = [float(v) for v in a.bbox.split(",")] if a.bbox else None
+    types = "props" if a.props_only else (a.types.split(",") if a.types else None)
+    vs = [ev["v_ms"] for ev in events]
+    gs_range = (min(vs) * (1 - a.speed_tol) * 0.85, max(vs) * (1 + a.speed_tol) * 1.15)
+    max_alt = max(ev["d_slant_m"] for ev in events) * (1 + a.dist_tol) + 4000   # marge relief
+    print(f"lecture des traces (vitesse {gs_range[0]:.0f}-{gs_range[1]:.0f} m/s, altitude < {max_alt:.0f} m)...")
+    tracks = load_tracks(a.tracks, t_start - a.start_uncert - 900,
+                         t_start + a.start_uncert + dur + 900, bbox, types, a.geoid_n,
+                         gs_range=None if a.no_prefilter else gs_range, max_alt=None if a.no_prefilter else max_alt)
+    print(f"{len(tracks)} avions dans la fenetre temporelle")
+    if not tracks:
+        sys.exit("aucune trace : verifie --start, --bbox et le fichier de traces")
+
+    # toutes les (position, heure de debut) compatibles avec chaque passage, sur toute la plage horaire
+    per_ev = [event_candidates(ev, tracks, t_start, a) for ev in events]
+    for n, p in enumerate(per_ev, 1):
+        print(f"passage {n} : {len(p['off'])} positions/heures compatibles")
+    raw = []
+    if all(len(p["off"]) for p in per_ev):
+        if len(events) == 1:
+            p = per_ev[0]
+            raw = [dict(lat=p["lat"][i], lon=p["lon"][i], offset=float(p["off"][i]), tracks=[int(p["k"][i])],
+                        spread=0.0) for i in range(len(p["off"]))]
+        else:
+            # appariement : meme heure de debut (+-time_tol) ET meme lieu (+-match_radius)
+            scale = a.match_radius / a.time_tol
+            P0 = per_ev[0]
+            X0 = np.c_[latlon_xyz(P0["lat"], P0["lon"]), P0["off"] * scale]
+            ok = np.ones(len(X0), bool)
+            match = []
+            for p in per_ev[1:]:
+                tree = cKDTree(np.c_[latlon_xyz(p["lat"], p["lon"]), p["off"] * scale])
+                dist, j = tree.query(X0, distance_upper_bound=a.match_radius * 1.42)
+                ok &= np.isfinite(dist)
+                match.append((p, j, dist))
+            for i in np.where(ok)[0]:
+                lats = [P0["lat"][i]] + [p["lat"][j[i]] for p, j, _ in match]
+                lons = [P0["lon"][i]] + [p["lon"][j[i]] for p, j, _ in match]
+                offs = [P0["off"][i]] + [p["off"][j[i]] for p, j, _ in match]
+                raw.append(dict(lat=float(np.mean(lats)), lon=float(np.mean(lons)), offset=float(np.mean(offs)),
+                                tracks=[int(P0["k"][i])] + [int(p["k"][j[i]]) for p, j, _ in match],
+                                spread=float(max(dd[i] for _, _, dd in match))))
+    print(f"{len(raw)} hypotheses brutes (avion(s) + decalage temporel)")
+    if not raw:
+        sys.exit("aucune hypothese : elargis --speed-tol, --dist-tol, --match-radius ou --start-uncert")
+
+    # deduplication : meme avions + meme zone (~500 m) + meme decalage (~1 min)
+    raw.sort(key=lambda r: r["spread"])
+    seen, cands = set(), []
+    for r in raw:
+        key = (tuple(r["tracks"]), round(r["lat"] * 200), round(r["lon"] * 200), round(r["offset"] / 60))
+        if key not in seen:
+            seen.add(key)
+            cands.append(r)
+    if len(cands) > a.max_refine:
+        cands = prescore(cands, events, tracks, t_start)[: a.max_refine]
+    auto_elev = a.ground_elev is None and not a.no_auto_elev
+    elev = fetch_elevations([r["lat"] for r in cands], [r["lon"] for r in cands]) if auto_elev else None
+    for i, r in enumerate(cands):
+        r["ground"] = float(elev[i]) if elev is not None else float(a.ground_elev or 0.0)
+    if elev is not None:
+        print(f"altitude du sol des hypotheses : {elev.min():.0f} a {elev.max():.0f} m")
+    print(f"affinage de {len(cands)} hypotheses sur la forme complete des courbes...")
+
+    results = []
+    for n, cnd in enumerate(cands):
+        res = refine(cnd, events, tracks, t_start, a)
+        if np.isfinite(res["score_hz"]):
+            results.append(res)
+        if (n + 1) % 25 == 0:
+            print(f"  {n+1}/{len(cands)}")
+    if elev is not None and results:
+        # la position affinee peut avoir bouge de quelques km : on reverifie l'altitude
+        results.sort(key=lambda r: r["score_hz"])
+        top = results[:20]
+        e2 = fetch_elevations([r["lat"] for r in top], [r["lon"] for r in top])
+        if e2 is not None:
+            for i, r in enumerate(top):
+                if abs(e2[i] - r["ground"]) > 10:
+                    r2 = refine(dict(lat=r["lat"], lon=r["lon"], offset=r["offset"], tracks=r["tracks"],
+                                     ground=float(e2[i])), events, tracks, t_start, a)
+                    if np.isfinite(r2["score_hz"]):
+                        results[i] = r2
+    for res in results:
+        res["unheard"] = silence_check(res, events, tracks, t_start, a)
+        res["rank_score"] = res["score_hz"] + a.silence_penalty * len(res["unheard"])
+        res["bb_z"], res["bb_n"] = 0.0, 0
+    results.sort(key=lambda r: r["rank_score"])
+    if getattr(a, "audio", None) and results:
+        # on garde un seul representant par zone (~2 km) avant le controle large bande
+        top, seen = [], set()
+        for r in results:
+            key = (round(r["lat"] * 50), round(r["lon"] * 50), round(r["offset"] / 300))
+            if key not in seen:
+                seen.add(key)
+                top.append(r)
+            if len(top) >= a.bb_top:
+                break
+        print(f"controle du bruit large bande (avions proches vs bouffees de bruit) sur {len(top)} zones...")
+        for r in top:   # les avions de l'hypothese sont deja expliques par les raies : on les exclut
+            r["icaos"] = [tracks[k].icao for k in r["tracks"]]
+        broadband_check(top, a, t_start, dur, events[0]["c_ms"])
+        for r in top:
+            r["rank_score"] -= a.bb_weight * max(r["bb_z"], 0.0)
+        results.sort(key=lambda r: r["rank_score"])
+
+    rows = []
+    for r in results:
+        rows.append(dict(rank_score=r["rank_score"], residual_hz=r["score_hz"], lat=r["lat"], lon=r["lon"],
+                         ground_elev_m=round(r["ground"], 1), broadband_z=round(r["bb_z"], 2),
+                         near_aircraft=r["bb_n"],
+                         start_utc=pd.Timestamp(t_start + r["offset"], unit="s", tz="UTC").isoformat(),
+                         aircraft=";".join(f"{tracks[k].icao}/{tracks[k].callsign or '?'}/{tracks[k].type or '?'}"
+                                           for k in r["tracks"]),
+                         unheard_closer=";".join(r["unheard"])))
+    pd.DataFrame(rows).to_csv(a.output, index=False)
+    print(f"\nTop {min(a.top, len(rows))} (residu RMS en Hz, plus bas = mieux) -> {a.output}")
+    for r in rows[: a.top]:
+        print(f"  {r['rank_score']:6.3f}  {r['lat']:.5f},{r['lon']:.5f}  sol={r['ground_elev_m']:.0f} m  debut={r['start_utc']}  "
+              f"{r['aircraft']}" + (f"  [bruit large bande z={r['broadband_z']:+.1f}, {r['near_aircraft']} avions]" if r['near_aircraft'] else "") + (f"  [!non entendus: {r['unheard_closer']}]" if r["unheard_closer"] else ""))
+    if results:
+        plot_best(results[0], events, tracks, t_start, a)
+        try:
+            import folium
+            m = folium.Map(location=[results[0]["lat"], results[0]["lon"]], zoom_start=12)
+            for i, r in enumerate(results[: a.top]):
+                folium.Marker([r["lat"], r["lon"]], tooltip=f"#{i+1} {r['rank_score']:.3f} Hz").add_to(m)
+            m.save(a.output.rsplit(".", 1)[0] + "_map.html")
+        except ImportError:
+            pass
+
+
+def plot_best(res, events, tracks, t_start, a):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    c = events[0]["c_ms"]
+    fig, axs = plt.subplots(1, len(events), figsize=(6 * len(events), 4), squeeze=False)
+    for ax, ev, k in zip(axs[0], events, res["tracks"]):
+        ev2 = dict(ev)
+        ev2["t"], ev2["f"] = ev["t"], ev["f"]
+        tr = tracks[k]
+        t = np.asarray(ev["t"])
+        f = np.asarray(ev["f"])
+        # courbe predite pour tous les points
+        rms, f0 = predict_rms(ev, tr, np.array([0.0]), np.array([0.0]), t_start + res["offset"],
+                              res["lat"], res["lon"], res["ground"], c, max_pts=10 ** 6)
+        px, py, pz = tr.enu(res["lat"], res["lon"], res["ground"])
+        te = t_start + res["offset"] + t
+        tq = te.copy()
+        for _ in range(8):
+            ip = lambda y: np.interp(te, tr.t, y)
+            te = tq - np.sqrt(ip(px) ** 2 + ip(py) ** 2 + ip(pz) ** 2) / c
+        ip = lambda y: np.interp(te, tr.t, y)
+        dx, dy, dz = -ip(px), -ip(py), -ip(pz)
+        r = np.sqrt(dx * dx + dy * dy + dz * dz)
+        trk = np.radians(tr.trk_u)
+        vr = (np.interp(te, tr.t, tr.gs * np.sin(trk)) * dx + np.interp(te, tr.t, tr.gs * np.cos(trk)) * dy
+              + np.interp(te, tr.t, tr.vz) * dz) / r
+        ax.plot(t, f, ".", ms=3, label="audio")
+        ax.plot(t, f0[0] * c / (c - vr), "r-", label=f"ADS-B {tr.icao} {tr.callsign}")
+        ax.set_title(f"residu {rms[0]:.2f} Hz")
+        ax.set_xlabel("temps (s)")
+        ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(a.output.rsplit(".", 1)[0] + "_best.png", dpi=110)
+
+
+# --------------------------------------------------------------------------- adsb.lol
+def trace_rows(d, name, t0, t1, box=None, max_alt_ft=None):
+    """Lignes CSV d'une trace readsb 'trace_full' : {icao, timestamp, t (type), trace:[[dt, lat, lon,
+    alt_baro_ft|'ground', gs_kt, track, flags, vrate, details, source, alt_geom_ft, ...]]}.
+    box = (lat_min, lat_max, lon_min, lon_max)."""
+    base = d.get("timestamp", 0)
+    icao = d.get("icao", name[11:17])
+    typ = d.get("t", "")
+    cs = ""
+    for p in d.get("trace", []):
+        tt = base + p[0]
+        if tt < t0 or tt > t1 or p[3] == "ground":
+            continue
+        if box and not (box[0] <= p[1] <= box[1] and box[2] <= p[2] <= box[3]):
+            continue
+        flags = p[6] if len(p) > 6 and isinstance(p[6], int) else 0
+        details = p[8] if len(p) > 8 and isinstance(p[8], dict) else {}
+        geo = p[10] if len(p) > 10 and p[10] is not None else details.get("alt_geom")
+        baro = p[3]
+        if flags & 8:                      # l'altitude principale est deja geometrique
+            geo, baro = (baro if geo is None else geo), None
+        if geo is None and baro is None:
+            continue
+        if max_alt_ft and min(v for v in (geo, baro) if v is not None) > max_alt_ft:
+            continue
+        if details.get("flight"):
+            cs = details["flight"].strip()
+        yield (round(tt, 1), icao, cs, typ, p[1], p[2], baro, geo, p[4], p[5])
+
+
+TRACK_COLUMNS = ["time", "icao24", "callsign", "type", "lat", "lon", "alt_baro_ft", "alt_geom_ft", "gs_kt", "track_deg"]
+
+
+def cmd_tracks_adsblol(a):
+    """Convertit un dossier de traces readsb/adsb.lol en CSV, ecrit au fil de l'eau."""
+    import csv
+    t0, t1 = parse_time(a.start), parse_time(a.end)
+    box = None
+    if a.bbox:
+        b = [float(v) for v in a.bbox.split(",")]
+        box = (min(b[0], b[2]), max(b[0], b[2]), min(b[1], b[3]), max(b[1], b[3]))
+    files = glob.glob(os.path.join(a.folder, "**", "trace_full_*.json*"), recursive=True)
+    n_pts = n_geo = 0
+    planes = set()
+    with open(a.output, "w", newline="") as out:
+        w = csv.writer(out)
+        w.writerow(TRACK_COLUMNS)
+        for nf, fp in enumerate(files, 1):
+            try:
+                with gzip.open(fp, "rt") as fh:
+                    d = json.load(fh)
+            except OSError:
+                d = json.load(open(fp))
+            for row in trace_rows(d, os.path.basename(fp), t0, t1, box, a.max_alt_ft):
+                w.writerow(row)
+                n_pts += 1
+                n_geo += row[7] is not None
+                planes.add(row[1])
+            if nf % 10000 == 0:
+                print(f"  {nf}/{len(files)} fichiers, {n_pts} points")
+    print(f"{n_pts} points, {len(planes)} avions, {100 * n_geo / max(n_pts, 1):.0f} % avec altitude GPS -> {a.output}")
+
+
+# --------------------------------------------------------------------------- demo
+def cmd_demo(a):
+    rng = np.random.default_rng(a.seed)
+    lat0, lon0 = 45.4000, -72.7000          # observateur cache
+    t_start = parse_time("2026-09-08T14:00:00Z")
+    c = speed_of_sound(15)
+    dur, sr = 1500.0, 4000
+    # (callsign, type, v m/s, alt m, cap, ecart lateral m, t CPA emission, f0 Hz)
+    planes = [("CGPCA", "PC12", 135.0, 2400.0, 70.0, 1800.0, 300.0, 98.0),
+              ("CFKAB", "B350", 125.0, 1800.0, 160.0, -2500.0, 1220.0, 132.0)]
+    for i in range(30):   # avions leurres, dont plusieurs a vitesses similaires
+        planes.append((f"DEC{i:02d}", rng.choice(["PC12", "B350", "C208", "B738", "DH8D"]),
+                       rng.uniform(60, 240), rng.uniform(600, 11000), rng.uniform(0, 360),
+                       rng.choice([-1, 1]) * rng.uniform(8000, 70000), rng.uniform(-600, 2100), 0.0))
+    rows = []
+    t_tr = np.arange(-1800, 3600, 5.0)
+    sig_ctrl_t = np.arange(0, dur, 0.05)
+    audio_ctrl = []
+    for n, (cs, typ, v, alt, hdg, lat_off, tcpa, f0) in enumerate(planes):
+        h = math.radians(hdg)
+        ux, uy = math.sin(h), math.cos(h)          # direction de vol (E, N)
+        nx, ny = math.cos(h), -math.sin(h)         # perpendiculaire
+        x = lat_off * nx + v * (t_tr - tcpa) * ux
+        y = lat_off * ny + v * (t_tr - tcpa) * uy
+        la, lo = from_enu(x + rng.normal(0, 8, len(x)), y + rng.normal(0, 8, len(y)), lat0, lon0)
+        icao = f"c0{n:04x}"
+        for k in range(len(t_tr)):
+            geo_ft = round((alt + a.ground + a.geoid_n) / FT) if n % 4 != 1 else None  # 1 avion sur 4 sans GPS
+            rows.append((t_start + t_tr[k], icao, cs, typ, la[k], lo[k], round((alt + a.ground + a.baro_bias) / FT),
+                         geo_ft, round(v / KT, 1), hdg))
+        if f0 > 0:
+            tr = sig_ctrl_t
+            te = tr - 2000 / c
+            for _ in range(15):
+                px, py = lat_off * nx + v * (te - tcpa) * ux, lat_off * ny + v * (te - tcpa) * uy
+                te = tr - np.sqrt(px ** 2 + py ** 2 + alt ** 2) / c
+            px, py = lat_off * nx + v * (te - tcpa) * ux, lat_off * ny + v * (te - tcpa) * uy
+            r = np.sqrt(px ** 2 + py ** 2 + alt ** 2)
+            vr = v * (-(px * ux + py * uy)) / r
+            audio_ctrl.append((f0 * c / (c - vr), 900.0 / r))
+    pd.DataFrame(rows, columns=["time", "icao24", "callsign", "type", "lat", "lon", "alt_baro_ft", "alt_geom_ft",
+                                "gs_kt", "track_deg"]) \
+        .sample(frac=1, random_state=1).to_csv(os.path.join(a.outdir, "demo_tracks.csv"), index=False)
+    ts = np.arange(int(dur * sr)) / sr
+    x = np.zeros_like(ts)
+    for fr, amp in audio_ctrl:
+        fi, ai = np.interp(ts, sig_ctrl_t, fr), np.interp(ts, sig_ctrl_t, amp)
+        ph = 2 * np.pi * np.cumsum(fi) / sr
+        x += ai * (np.sin(ph) + 0.6 * np.sin(2 * ph + 1) + 0.3 * np.sin(3 * ph + 2))
+    noise = signal.lfilter([1], [1, -0.97], rng.normal(0, 1, len(ts)))  # bruit "vent" grave
+    x = x * a.gain + noise * 0.02 + 0.03 * np.sin(2 * np.pi * 120 * ts) + rng.normal(0, 0.05, len(ts))
+    x = x / np.abs(x).max() * 0.8
+    wavfile.write(os.path.join(a.outdir, "demo_audio.wav"), sr, (x * 32767).astype(np.int16))
+    print("demo_audio.wav + demo_tracks.csv generes. Position cachee : 45.40000,-72.70000, debut 2026-09-08T14:00:00Z")
+    print("Indices : passages vers t~300 s (fondamentale 60-170 Hz) et t~1220 s (90-220 Hz)")
+
+
+# --------------------------------------------------------------------------- CLI
+def add_locate_args(q, tracks_required=True):
+    q.add_argument("--tracks", required=tracks_required, help="CSV ADS-B (time, icao24, lat, lon, alt, vitesse, cap)")
+    q.add_argument("--start", required=tracks_required, help="debut estime de l'enregistrement (UTC ISO)")
+    q.add_argument("--start-uncert", type=float, default=0, help="incertitude sur le debut (s)")
+    q.add_argument("--offset-step", type=float, default=2, help="pas d'echantillonnage des traces (s)")
+    q.add_argument("--time-tol", type=float, default=5, help="accord sur l'heure de debut entre passages (s)")
+    q.add_argument("--no-prefilter", action="store_true", help="charge toutes les traces (vitesse/altitude)")
+    q.add_argument("--bbox", help="lat1,lon1,lat2,lon2 pour limiter la zone")
+    q.add_argument("--types", help="codes OACI a garder, ex: PC12,B350,C208")
+    q.add_argument("--props-only", action="store_true",
+                   help="ne garder que les avions a helice/helicopteres (+ types inconnus)")
+    q.add_argument("--temp-c", type=float, default=15)
+    q.add_argument("--ground-elev", type=float, default=None,
+                   help="altitude du sol (m) ; par defaut recuperee automatiquement (Open-Meteo)")
+    q.add_argument("--no-auto-elev", action="store_true", help="ne pas interroger l'API d'altitude (sol = 0 m)")
+    q.add_argument("--geoid-n", type=float, default=0.0,
+                   help="ondulation du geoide N (m) a retirer de l'altitude GPS (ex: ~-30 au sud du Quebec)")
+    q.add_argument("--speed-tol", type=float, default=0.15, help="tolerance relative sur la vitesse")
+    q.add_argument("--dist-tol", type=float, default=0.3, help="tolerance relative sur la distance")
+    q.add_argument("--match-radius", type=float, default=2000, help="accord entre passages (m)")
+    q.add_argument("--refine-km", type=float, default=3)
+    q.add_argument("--refine-step", type=float, default=200)
+    q.add_argument("--max-refine", type=int, default=150, help="hypotheses affinees apres pre-classement")
+    q.add_argument("--silence-factor", type=float, default=1.0)
+    q.add_argument("--silence-penalty", type=float, default=0.5, help="Hz ajoutes par avion proche non entendu")
+    q.add_argument("--top", type=int, default=10)
+    q.add_argument("--audio", help="audio d'origine : active le controle du bruit large bande des avions proches")
+    q.add_argument("--bb-top", type=int, default=40, help="nombre de zones soumises au controle large bande")
+    q.add_argument("--bb-radius", type=float, default=3500, help="distance max des avions pris en compte (m)")
+    q.add_argument("--bb-weight", type=float, default=0.25, help="bonus (Hz) par ecart-type de coincidence")
+    q.add_argument("--bb-min", type=int, default=3, help="nombre min d'autres avions pour le controle large bande")
+    q.add_argument("-o", "--output", default="candidates.csv")
+
+
+def add_detect_args(q):
+    q.add_argument("--fmin", type=float, default=40)
+    q.add_argument("--fmax", type=float, default=600)
+    q.add_argument("--det-hop", type=float, default=0.5, help="pas temporel de la detection (s)")
+    q.add_argument("--log-step", type=float, default=0.005, help="pas en log-frequence")
+    q.add_argument("--beta-min", type=float, default=0.08, help="v/c min (0.08 = 27 m/s)")
+    q.add_argument("--beta-max", type=float, default=0.48, help="v/c max (0.48 = 163 m/s)")
+    q.add_argument("--beta-step", type=float, default=0.04)
+    q.add_argument("--tau-min", type=float, default=3, help="d/v min (s)")
+    q.add_argument("--tau-max", type=float, default=90, help="d/v max (s)")
+    q.add_argument("--n-tau", type=int, default=8)
+    q.add_argument("--z-thresh", type=float, default=6, help="seuil de detection (plus bas = plus sensible)")
+    q.add_argument("--min-sep", type=float, default=20, help="ecart min entre deux detections (s)")
+    q.add_argument("--max-candidates", type=int, default=60)
+    q.add_argument("--min-db", type=float, default=3)
+    q.add_argument("--min-points", type=int, default=40)
+    q.add_argument("--max-rms", type=float, default=1.5, help="residu max d'un passage valide (Hz)")
+    q.add_argument("--min-contrast", type=float, default=4.5, help="contraste min courbe/temoins (dB)")
+    q.add_argument("--outlier-hz", type=float, default=1.5)
+    q.add_argument("--outdir", default="passes")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest="cmd", required=True)
+
+    def audio_opts(q):
+        q.add_argument("audio")
+        q.add_argument("--sr", type=int, default=4000, help="re-echantillonnage (Hz)")
+        q.add_argument("--win", type=float, default=1.0, help="fenetre FFT (s) ; 1 s = ~1 Hz de resolution")
+        q.add_argument("--hop", type=float, default=0.25, help="pas (s)")
+        q.add_argument("--notch", type=lambda s: [float(v) for v in s.split(",")], default=[],
+                       help="bourdonnements a ignorer, ex: 60,120,180")
+
+    q = sp.add_parser("spectro")
+    audio_opts(q)
+    q.add_argument("--fmin", type=float, default=40)
+    q.add_argument("--fmax", type=float, default=600)
+    q.add_argument("--tmin", type=float)
+    q.add_argument("--tmax", type=float)
+    q.add_argument("-o", "--output", default="spectro.png")
+    q.set_defaults(fn=cmd_spectro)
+
+    q = sp.add_parser("extract")
+    audio_opts(q)
+    q.add_argument("--tmin", type=float, required=True)
+    q.add_argument("--tmax", type=float, required=True)
+    q.add_argument("--fmin", type=float, required=True)
+    q.add_argument("--fmax", type=float, required=True)
+    q.add_argument("--max-slope", type=float, default=15, help="pente max de la crete (Hz/s)")
+    q.add_argument("--penalty", type=float, default=0.3, help="penalite par saut de bin (dB)")
+    q.add_argument("--min-db", type=float, default=4, help="SNR min pour garder un point")
+    q.add_argument("--plot", action="store_true")
+    q.add_argument("-o", "--output", default="pass.csv")
+    q.set_defaults(fn=cmd_extract)
+
+    q = sp.add_parser("fit")
+    q.add_argument("ridge")
+    q.add_argument("--temp-c", type=float, default=15, help="temperature de l'air (vitesse du son)")
+    q.add_argument("--outlier-hz", type=float, default=1.5, help="seuil min d'aberrance (Hz)")
+    q.add_argument("-o", "--output", default="pass.json")
+    q.set_defaults(fn=cmd_fit)
+
+    q = sp.add_parser("locate")
+    q.add_argument("passes", nargs="+", help="fichiers JSON produits par 'fit' ou 'detect'")
+    add_locate_args(q)
+    q.set_defaults(fn=cmd_locate)
+
+    q = sp.add_parser("detect", help="detection automatique des passages")
+    audio_opts(q)
+    add_detect_args(q)
+    q.add_argument("--temp-c", type=float, default=15)
+    q.set_defaults(fn=cmd_detect)
+
+    q = sp.add_parser("auto", help="detection + localisation en une commande")
+    audio_opts(q)
+    add_detect_args(q)
+    add_locate_args(q, tracks_required=False)
+    q.add_argument("--use", type=int, default=2, help="nombre de meilleurs passages a utiliser")
+    q.set_defaults(fn=cmd_auto)
+
+    q = sp.add_parser("tracks-adsblol")
+    q.add_argument("folder")
+    q.add_argument("--start", required=True)
+    q.add_argument("--end", required=True)
+    q.add_argument("--bbox")
+    q.add_argument("--max-alt-ft", type=float, default=None, help="ignore les points plus hauts (allege le CSV)")
+    q.add_argument("-o", "--output", default="tracks.csv")
+    q.set_defaults(fn=cmd_tracks_adsblol)
+
+    q = sp.add_parser("demo")
+    q.add_argument("--outdir", default=".")
+    q.add_argument("--seed", type=int, default=0)
+    q.add_argument("--gain", type=float, default=0.06, help="volume des avions (0 = aucun avion)")
+    q.add_argument("--ground", type=float, default=0, help="altitude du sol du lieu cache (m)")
+    q.add_argument("--baro-bias", type=float, default=0, help="erreur de l'altitude barometrique (m)")
+    q.add_argument("--geoid-n", type=float, default=0, help="ondulation du geoide (m)")
+    q.set_defaults(fn=cmd_demo)
+
+    return p
+
+
+def main():
+    a = build_parser().parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

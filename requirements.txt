@@ -1,0 +1,7 @@
+numpy
+scipy
+pandas
+matplotlib
+streamlit>=1.40
+imageio-ffmpeg
+tzdata

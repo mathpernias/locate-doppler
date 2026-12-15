@@ -1,0 +1,66 @@
+# Localisateur Doppler
+
+![Aperçu du résultat sur l'enregistrement d'Oyster Bay](docs/apercu-oyster-bay.png)
+
+Dépose un enregistrement audio : l'application retrouve où il a été fait en écoutant les avions
+à hélice qui passent (effet Doppler) et en les comparant aux traces ADS-B publiques du jour.
+
+## Installation (une seule fois)
+
+1. Installe **Python 3.11 ou plus récent** depuis https://www.python.org/downloads/
+   en cochant **« Add python.exe to PATH »** pendant l'installation.
+2. Décompresse ce dossier où tu veux, sur un disque avec **au moins 10 Go libres**.
+
+## Utilisation
+
+1. Double-clique sur **`Lancer.bat`** (Mac/Linux : `./lancer.sh`).
+   La première fois, l'installation des composants prend quelques minutes.
+2. L'application s'ouvre dans ton navigateur (http://localhost:8501).
+3. Dans la barre de gauche, choisis la **zone de recherche** et le **fuseau horaire**.
+4. **Dépose ton fichier** (mp3, m4a, wav, mp4…).
+   - Si le fichier contient l'heure d'enregistrement (iPhone, etc.), l'analyse démarre toute seule.
+   - Sinon, indique la date (et l'heure si tu la connais), puis clique sur **Lancer l'analyse complète**.
+5. L'application enchaîne :
+   - la détection des passages d'avions dans l'audio ;
+   - le téléchargement des traces adsb.lol du jour (environ 4 Go par jour, gardées en cache) ;
+   - la conversion des traces pour ta zone (quelques minutes) ;
+   - la localisation, avec l'altitude du sol (Open-Meteo) et le contrôle du bruit des jets.
+6. Résultat : coordonnées, heure de début, niveau de confiance, carte et lien Google Maps.
+
+## Si la détection automatique se trompe
+
+Les bourdonnements de machines ou les voitures peuvent créer de faux « passages ».
+Dans la section **2. Passages d'avions** :
+
+- ouvre le spectrogramme complet et repère les vraies courbes en S qui descendent sur 1 à 3 minutes ;
+- active **Ajouter un passage à la main**, puis encadre chaque courbe (début/fin en secondes,
+  fréquences min/max de la courbe la plus basse) et clique sur **Ajouter ce passage** ;
+- garde au moins 2 passages d'avions volant dans des directions différentes, puis clique sur
+  **Relancer la localisation**.
+
+## Bon à savoir
+
+- Il faut au moins **2 passages d'avions à hélice** bien audibles : en pratique 1 à 2 h d'enregistrement.
+- Les traces d'un jour sont publiées par adsb.lol **le lendemain** : un enregistrement fait aujourd'hui
+  ne peut être analysé que demain.
+- Connaître l'heure, même à ±30 min près, réduit beaucoup les fausses pistes.
+- Le cache des traces se vide depuis la barre de gauche. Les analyses sont gardées dans `travaux/`.
+- Utilise l'application sur tes propres enregistrements ou des défis publics.
+
+## Sources de données
+
+- Traces des avions : adsb.lol, archives quotidiennes sur GitHub (licence ODbL).
+- Altitude du sol : API d'élévation Open-Meteo (Copernicus DEM, 90 m).
+- Méthode : reconstitution de la vidéo de colsto
+  « I discovered a sound that leaks your exact location » (novembre 2026).
+
+## Structure du code
+
+| Fichier | Rôle |
+|---|---|
+| `app.py` | Interface (Streamlit) : dépôt du fichier, réglages, affichage des résultats |
+| `pipeline.py` | Enchaînement sans interface : infos audio, téléchargement et conversion adsb.lol, détection, localisation |
+| `doppler_locate.py` | Moteur : spectrogramme, modèle Doppler, détection, recherche et classement des positions. Utilisable seul en ligne de commande (`python doppler_locate.py -h`) |
+
+Tester le moteur sans données réelles : `python doppler_locate.py demo`, puis
+`python doppler_locate.py auto demo_audio.wav --tracks demo_tracks.csv --start 2026-09-08T14:03:00Z --start-uncert 300`.

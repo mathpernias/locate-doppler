@@ -1,0 +1,333 @@
+"""Application : depose un enregistrement audio -> detection des passages d'avions (Doppler),
+telechargement des traces ADS-B du jour, altitude du sol, localisation.
+Lancement : python -m streamlit run app.py   (ou double-clic sur Lancer.bat)"""
+import contextlib
+import datetime as dt
+import hashlib
+import math
+import os
+import shutil
+import sys
+
+import pandas as pd
+import streamlit as st
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pipeline as P  # noqa: E402
+
+st.set_page_config(page_title="Localiser un son par le Doppler des avions", page_icon="✈️", layout="wide")
+S = st.session_state
+
+
+# --------------------------------------------------------------------------- utilitaires
+class LogBox:
+    """Affiche en direct les dernieres lignes imprimees par le moteur."""
+
+    def __init__(self, ph, n=14):
+        self.ph, self.n, self.buf = ph, n, ""
+
+    def write(self, s):
+        self.buf += s
+        lines = [l for l in self.buf.replace("\r", "\n").split("\n") if l.strip()]
+        self.ph.code("\n".join(lines[-self.n:]) or " ", language=None)
+
+    def flush(self):
+        pass
+
+
+def step(label, fn, *args, **kw):
+    """Execute une etape avec journal en direct ; arrete proprement en cas d'erreur."""
+    with st.status(label, expanded=True) as box:
+        ph = st.empty()
+        try:
+            with contextlib.redirect_stdout(LogBox(ph)):
+                out = fn(*args, **kw)
+        except SystemExit as e:
+            box.update(label=f"{label} — échec", state="error")
+            st.error(str(e))
+            st.stop()
+        except Exception as e:  # noqa: BLE001
+            box.update(label=f"{label} — erreur", state="error")
+            st.error(f"{type(e).__name__} : {e}")
+            st.stop()
+        box.update(label=f"{label} ✓", state="complete", expanded=False)
+        return out
+
+
+def quick(label, fn, *args, **kw):
+    """Variante sans encadre (utilisable dans un expander) : simple indicateur d'attente."""
+    with st.spinner(label + "…"):
+        try:
+            with contextlib.redirect_stdout(open(os.devnull, "w")):
+                return fn(*args, **kw)
+        except SystemExit as e:
+            st.error(str(e))
+        except Exception as e:  # noqa: BLE001
+            st.error(f"{type(e).__name__} : {e}")
+    return None
+
+
+def folder_size(path):
+    tot = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                tot += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return tot
+
+
+def km(lat1, lon1, lat2, lon2):
+    return math.hypot((lat1 - lat2) * 111.2, (lon1 - lon2) * 111.2 * math.cos(math.radians(lat1)))
+
+
+# --------------------------------------------------------------------------- barre laterale
+with st.sidebar:
+    st.header("Réglages")
+    region_name = st.selectbox("Zone de recherche", list(P.REGIONS) + ["Personnalisée"], index=0)
+    if region_name == "Personnalisée":
+        c1, c2 = st.columns(2)
+        la1 = c1.number_input("Latitude min", value=44.5, format="%.2f")
+        lo1 = c2.number_input("Longitude min", value=-76.0, format="%.2f")
+        la2 = c1.number_input("Latitude max", value=47.5, format="%.2f")
+        lo2 = c2.number_input("Longitude max", value=-70.0, format="%.2f")
+        box = (la1, lo1, la2, lo2)
+    else:
+        box = P.REGIONS[region_name]
+    st.caption("Plus la zone est petite, plus c'est rapide et moins il y a de fausses pistes.")
+    tz = st.selectbox("Fuseau horaire de l'enregistrement",
+                      ["America/Toronto", "America/New_York", "America/Chicago", "America/Denver",
+                       "America/Los_Angeles", "America/Halifax", "Europe/Paris", "Europe/London", "UTC"])
+    temp_c = st.slider("Température de l'air (°C)", -30, 40, 15, help="Change la vitesse du son.")
+    props_only = st.checkbox("Avions à hélice seulement", True,
+                             help="Les jets ne produisent quasiment pas de raie nette.")
+    max_refine = st.select_slider("Hypothèses affinées", [150, 300, 600, 1000], 300,
+                                  help="Plus = plus sûr mais plus lent.")
+    n_auto = st.select_slider("Passages utilisés en automatique", [2, 3], 2)
+    auto_run = st.checkbox("Lancer automatiquement au dépôt du fichier", True)
+    st.divider()
+    used = folder_size(P.DATA_DIR) / 1e9 if os.path.isdir(P.DATA_DIR) else 0
+    st.caption(f"Cache des traces : {used:.1f} Go dans `{os.path.basename(P.DATA_DIR)}`")
+    if st.button("Vider le cache des traces", disabled=used == 0):
+        shutil.rmtree(P.DATA_DIR, ignore_errors=True)
+        st.rerun()
+
+# --------------------------------------------------------------------------- 1. fichier
+st.title("✈️ Localiser un enregistrement grâce aux avions")
+st.write("Dépose un fichier audio : l'application cherche les passages d'avions à hélice (effet Doppler), "
+         "télécharge les traces ADS-B du jour (adsb.lol), récupère l'altitude du sol et calcule où "
+         "l'enregistrement a été fait.")
+
+up = st.file_uploader("Fichier audio (mp3, m4a, wav, mp4…)",
+                      type=["mp3", "m4a", "wav", "mp4", "aac", "flac", "ogg", "mov", "webm"])
+if up is None:
+    st.info("Conseils : au moins 1 h d'enregistrement, téléphone immobile, à l'abri du vent, "
+            "qualité « sans perte » si possible.")
+    st.stop()
+
+file_key = hashlib.md5(f"{up.name}{up.size}".encode()).hexdigest()[:10]
+if S.get("file_key") != file_key:
+    for k in list(S.keys()):
+        del S[k]
+    S.file_key = file_key
+    stem = "".join(ch if ch.isalnum() else "_" for ch in os.path.splitext(up.name)[0])[:40]
+    S.job = os.path.join(P.JOBS_DIR, f"{stem}_{file_key}")
+    os.makedirs(S.job, exist_ok=True)
+    S.audio = os.path.join(S.job, "audio" + os.path.splitext(up.name)[1].lower())
+    with open(S.audio, "wb") as fh:
+        fh.write(up.getbuffer())
+    S.info = P.audio_info(S.audio)
+    S.just_uploaded = True
+    S.passes = []
+
+info = S.info
+dur = info["duration"] or 0
+
+# --------------------------------------------------------------------------- 2. heure
+st.subheader("1. Quand a-t-il été enregistré ?")
+guess, why = P.guess_start(info, tz)
+c1, c2, c3, c4 = st.columns([1, 1, 1, 1.4])
+c1.metric("Durée", f"{int(dur // 3600)} h {int(dur % 3600 // 60):02d} min" if dur >= 3600 else f"{dur / 60:.1f} min")
+unknown = c4.checkbox("Heure inconnue : chercher toute la journée", value=guess is None)
+d0 = guess.date() if guess is not None else dt.date.today()
+t0_ = guess.time().replace(microsecond=0) if guess is not None else dt.time(12, 0)
+day = c2.date_input("Date (locale)", d0, format="DD/MM/YYYY")
+if unknown:
+    local_day = pd.Timestamp(dt.datetime.combine(day, dt.time(0, 0))).tz_localize(tz)
+    half = max(0.0, (86400 - dur) / 2)
+    center_utc = (local_day + pd.Timedelta(seconds=half)).tz_convert("UTC")
+    uncert = half
+    c3.write("")
+    st.caption("Recherche sur toute la journée locale : plus long et plus de fausses pistes.")
+else:
+    tm = c3.time_input("Heure de début (locale)", t0_, step=60)
+    uncert_min = c4.number_input("Incertitude sur l'heure (± minutes)", 0, 720, 10 if guess is not None else 60)
+    center_utc = pd.Timestamp(dt.datetime.combine(day, tm)).tz_localize(tz).tz_convert("UTC")
+    uncert = uncert_min * 60.0
+if guess is not None:
+    st.caption(f"Heure proposée : {guess:%d/%m/%Y %H:%M:%S} ({why}).")
+t_lo = center_utc.timestamp() - uncert - 900
+t_hi = center_utc.timestamp() + uncert + dur + 900
+days = P.utc_days(t_lo, t_hi)
+st.caption(f"Traces nécessaires : {', '.join(d.strftime('%d/%m/%Y') for d in days)} (UTC), "
+           f"environ 4 Go par jour, gardées en cache.")
+
+with st.expander("Spectrogramme complet de l'audio"):
+    png = os.path.join(S.job, "spectrogramme.png")
+    if not os.path.exists(png):
+        quick("Calcul du spectrogramme", P.spectro, S.audio, png, fmin=30, fmax=600)
+    if os.path.exists(png):
+        st.image(png, use_container_width=True)
+    st.caption("Les passages d'avions à hélice sont des courbes qui descendent en S sur 1 à 3 minutes.")
+
+
+# --------------------------------------------------------------------------- 3. execution
+def ensure_tracks():
+    key = (round(t_lo), round(t_hi), tuple(box))
+    if S.get("tracks_key") != key or not os.path.exists(S.get("tracks_csv", "")):
+        bar = st.progress(0.0, "Préparation des traces…")
+        S.tracks_csv = step("Téléchargement et conversion des traces ADS-B", P.build_tracks, t_lo, t_hi, box,
+                            progress=lambda f, txt: bar.progress(min(max(f, 0.0), 1.0), txt))
+        S.tracks_key = key
+
+
+def run_locate(pass_files):
+    if len(pass_files) < 2:
+        st.warning("Il faut au moins 2 passages (avec des caps différents) pour localiser. "
+                   "Ajoute-en à la main dans la section 2.")
+        return
+    ensure_tracks()
+    S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
+                                 S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
+                                 props_only=props_only, max_refine=max_refine)
+
+
+go = st.button("▶ Lancer l'analyse complète", type="primary")
+if go or (auto_run and S.pop("just_uploaded", False) and not unknown):
+    S.passes, S.det_png = step("Détection des passages d'avions dans l'audio", P.detect, S.audio, S.job, temp_c)
+    best = sorted(S.passes, key=lambda r: -r.get("quality", 0))[:n_auto]
+    for r in S.passes:
+        r["utiliser"] = r in best
+    S.sel_version = S.get("sel_version", 0) + 1
+    run_locate([r["fichier"] for r in S.passes if r["utiliser"]])
+    if len(S.passes) < 2:
+        ensure_tracks()   # pour que l'ajout manuel puisse relancer vite
+
+# --------------------------------------------------------------------------- 4. passages
+st.subheader("2. Passages d'avions")
+if S.get("det_png") and os.path.exists(S.det_png):
+    st.image(S.det_png, use_container_width=True,
+             caption="Courbes détectées automatiquement (pointillés) sur le spectrogramme.")
+def pname(r):
+    return os.path.basename(r["fichier"]).replace(".json", "")
+
+
+if S.passes:
+    tab = pd.DataFrame([{
+        "passage": pname(r),
+        "utilisé": "✔" if r.get("utiliser") else "",
+        "instant (s)": round(r["t_cpa_rx_s"], 1),
+        "vitesse (kt)": round(r["v_kt"]),
+        "distance min (m)": round(r["d_slant_m"]),
+        "résidu (Hz)": round(r["rms_hz"], 2),
+        "contraste (dB)": None if pd.isna(r.get("contrast_db")) else round(r["contrast_db"], 1),
+        "origine": "manuel" if r.get("manuel") else "auto",
+    } for r in S.passes])
+    st.dataframe(tab, hide_index=True, use_container_width=True)
+    names = [pname(r) for r in S.passes]
+    chosen = st.multiselect("Passages utilisés pour la localisation", names,
+                            default=[pname(r) for r in S.passes if r.get("utiliser")],
+                            key=f"sel_{S.get('sel_version', 0)}")
+    for r in S.passes:
+        r["utiliser"] = pname(r) in chosen
+    st.caption("La détection automatique peut se tromper (bourdonnements de machines, voitures) : "
+               "retire les passages douteux et ajoute les bons à la main si besoin.")
+elif S.get("det_png"):
+    st.warning("Aucun passage net détecté automatiquement.")
+
+if st.toggle("Ajouter un passage à la main", key="manual_open",
+             value=bool(S.get("det_png")) and len(S.passes) < 2):
+    st.write("Repère une courbe en S dans le spectrogramme, puis encadre-la (début/fin en secondes, "
+             "fréquences min/max de la courbe la plus basse).")
+    a1, a2, a3, a4 = st.columns(4)
+    mt0 = a1.number_input("Début (s)", 0.0, float(dur), 0.0, 10.0)
+    mt1 = a2.number_input("Fin (s)", 0.0, float(dur), min(float(dur), 240.0), 10.0)
+    mf0 = a3.number_input("Fréquence min (Hz)", 20.0, 1500.0, 60.0, 5.0)
+    mf1 = a4.number_input("Fréquence max (Hz)", 20.0, 1500.0, 200.0, 5.0)
+    b1, b2 = st.columns(2)
+    if b1.button("Afficher cette zone du spectrogramme"):
+        z = os.path.join(S.job, f"zoom_{int(mt0)}_{int(mt1)}.png")
+        if quick("Zoom", P.spectro, S.audio, z, max(0, mt0 - 30), min(dur, mt1 + 30), max(20, mf0 - 30), mf1 + 30):
+            S.zoom_png = z
+    if b2.button("Ajouter ce passage", disabled=mt1 - mt0 < 30 or mf1 - mf0 < 10):
+        out = quick("Ajustement du passage", P.manual_pass, S.audio, S.job, mt0, mt1, mf0, mf1, temp_c)
+        if out:
+            r, png = out
+            r["utiliser"] = True
+            if not any(p.get("manuel") for p in S.passes):   # 1er passage manuel : on decoche l'automatique
+                for p in S.passes:
+                    p["utiliser"] = False
+            S.passes = [p for p in S.passes if p["fichier"] != r["fichier"]] + [r]
+            S.sel_version = S.get("sel_version", 0) + 1
+            S.zoom_png = png
+            st.rerun()
+    if S.get("zoom_png") and os.path.exists(S.zoom_png):
+        st.image(S.zoom_png, use_container_width=True)
+
+if S.passes and st.button("🔁 Relancer la localisation avec les passages cochés"):
+    run_locate([r["fichier"] for r in S.passes if r.get("utiliser")])
+
+# --------------------------------------------------------------------------- 5. resultats
+st.subheader("3. Résultat")
+res = S.get("results")
+if res is None:
+    st.write("Pas encore de résultat.")
+    st.stop()
+if res.empty:
+    st.error("Aucune position compatible trouvée. Essaie d'autres passages, une zone plus large, "
+             "ou une incertitude d'heure plus grande.")
+    st.stop()
+
+best = res.iloc[0]
+other = next((r for _, r in res.iloc[1:].iterrows() if km(best.lat, best.lon, r.lat, r.lon) > 2), None)
+margin = (other.rank_score - best.rank_score) if other is not None else float("inf")
+if best.residual_hz < 1.0 and margin > 0.3:
+    conf, color = "élevée", "green"
+elif margin > 0.1:
+    conf, color = "moyenne", "orange"
+else:
+    conf, color = "faible", "red"
+start_loc = pd.Timestamp(best.start_utc).tz_convert(tz)
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Latitude", f"{best.lat:.5f}")
+m2.metric("Longitude", f"{best.lon:.5f}")
+m3.metric(f"Début ({start_loc:%d/%m/%Y})", f"{start_loc:%H:%M:%S}")
+m4.metric("Écart des courbes", f"{best.residual_hz:.2f} Hz")
+st.markdown(f"**Confiance : :{color}[{conf}]** — "
+            + (f"la 2ᵉ zone candidate est à {km(best.lat, best.lon, other.lat, other.lon):.0f} km, "
+               f"avec un score moins bon de {margin:.2f}." if other is not None else "aucune autre zone candidate."))
+st.markdown(f"[Ouvrir dans Google Maps](https://www.google.com/maps/search/?api=1&query={best.lat:.6f},{best.lon:.6f})"
+            f" · avions : `{best.aircraft}`"
+            + (f" · bruit des avions proches : z = {best.broadband_z:+.1f} sur {int(best.near_aircraft)} avions"
+               if best.get("near_aircraft", 0) else ""))
+
+top = res.head(10).copy()
+near = res[[km(best.lat, best.lon, la, lo) < 15 for la, lo in zip(res.lat, res.lon)]].head(30)
+pts = pd.DataFrame({"latitude": near.lat, "longitude": near.lon,
+                    "couleur": ["#d62728"] + ["#1f77b4"] * (len(near) - 1),
+                    "taille": [60.0] + [25.0] * (len(near) - 1)})
+st.map(pts, latitude="latitude", longitude="longitude", color="couleur", size="taille", zoom=12)
+st.caption("Rouge : position la plus probable. Bleu : autres positions proches compatibles.")
+if S.get("best_png") and os.path.exists(S.best_png):
+    st.image(S.best_png, caption="Courbes de l'audio (points) et courbes prédites par les traces ADS-B (rouge) "
+             "à la meilleure position.", use_container_width=True)
+show = top.assign(**{"début (local)": top.start_utc.map(lambda s: f"{pd.Timestamp(s).tz_convert(tz):%d/%m %H:%M:%S}")})
+st.dataframe(show[["rank_score", "residual_hz", "lat", "lon", "ground_elev_m", "début (local)", "aircraft",
+                   "broadband_z", "near_aircraft", "unheard_closer"]].rename(columns={
+                       "rank_score": "score", "residual_hz": "écart (Hz)", "ground_elev_m": "sol (m)",
+                       "aircraft": "avions", "broadband_z": "bruit z", "near_aircraft": "avions proches",
+                       "unheard_closer": "plus proches non entendus"}),
+             hide_index=True, use_container_width=True)
+with open(os.path.join(S.job, "candidats.csv"), "rb") as fh:
+    st.download_button("Télécharger tous les candidats (CSV)", fh, "candidats.csv")
