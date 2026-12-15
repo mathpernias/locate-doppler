@@ -439,6 +439,70 @@ def mask_pass(r, f, t, L):
                 L[a0:min(b0 + 1, len(f)), jj] = np.minimum(L[a0:min(b0 + 1, len(f)), jj], 0)
 
 
+def energy_scores(Lc, f, t, c, beta, tau, tc_rx, f0s, K=1.5, step=2):
+    """Score d'une courbe Doppler : energie le long de sa partie EN PENTE (|t - CPA| <= K tau),
+    moins l'energie de courbes temoins decalees de +-5 % en frequence, fois sqrt(nombre de trames).
+    Un bourdonnement plat ou en escalier ne peut pas imiter la partie centrale d'une courbe en S."""
+    v = beta * c
+    d = tau * v
+    jj = np.arange(np.searchsorted(t, tc_rx - K * tau), np.searchsorted(t, tc_rx + K * tau), step)
+    jj = jj[(jj >= 0) & (jj < len(t))]
+    if len(jj) < 6:
+        return np.full(len(f0s), -1e9)
+    g = doppler_model(t[jj], 1.0, v, d, tc_rx - d / c, c)
+    df = f[1] - f[0]
+
+    def en(scale):
+        fi = np.clip(np.round(np.outer(f0s * scale, g) / df).astype(int), 1, len(f) - 2)
+        return np.maximum(np.maximum(Lc[fi, jj], Lc[fi - 1, jj]), Lc[fi + 1, jj]).mean(axis=1)
+
+    return (en(1.0) - 0.5 * (en(0.95) + en(1.05))) * np.sqrt(len(jj))
+
+
+def energy_search(Lc, f, t, c, tc0, f0c, beta_min=0.12, beta_max=0.5):
+    """Recherche grossiere puis fine de (vitesse, distance, instant, f0) maximisant energy_scores."""
+    def grid(betas, taus, tcs, f0s):
+        best = (-1e9, None)
+        for b in betas:
+            for ta in taus:
+                for tc in tcs:
+                    sc = energy_scores(Lc, f, t, c, b, ta, tc, f0s)
+                    i = int(np.argmax(sc))
+                    if sc[i] > best[0]:
+                        best = (float(sc[i]), (b, ta, tc, f0s[i]))
+        return best
+    s, (b, ta, tc, f0) = grid(np.arange(beta_min, beta_max + 1e-9, 0.03), np.geomspace(4, 80, 10),
+                              np.arange(tc0 - 15, tc0 + 15.1, 3),
+                              f0c * np.exp(np.arange(np.log(0.6), np.log(1.6), 0.015)))
+    s, (b, ta, tc, f0) = grid(np.arange(max(beta_min, b - 0.03), min(beta_max, b + 0.03) + 1e-9, 0.006),
+                              ta * np.geomspace(0.8, 1.25, 7), np.arange(tc - 3, tc + 3.01, 0.5),
+                              f0 * np.exp(np.arange(-0.03, 0.0301, 0.003)))
+    return s, b, ta, tc, f0
+
+
+def polish_pass(f, t, L, c, beta, tau, tc_rx, f0, dur, min_db=3.0, outlier_hz=1.0):
+    """Ajustement final par moindres carres sur les points suivis pres de la partie centrale."""
+    v = beta * c
+    d = tau * v
+    p = np.array([f0, v, d, tc_rx - d / c])
+    g = tt = ff = None
+    rms = np.inf
+    for tol in (0.025, 0.015, 0.01):
+        tq, tcr = p[2] / p[1], p[3] + p[2] / c
+        tt, ff, snr = guided_extract(f, t, L, lambda q: doppler_model(q, *p, c),
+                                     max(0.0, tcr - 1.5 * tq), min(dur, tcr + 1.5 * tq), tol)
+        k = snr >= min_db
+        if k.sum() < 15:
+            return None
+        p, _ = fit_pass(tt[k], ff[k], c, p_init=p)
+        res = np.abs(doppler_model(tt, *p, c) - ff)
+        g = k & (res < max(outlier_hz, 3 * 1.4826 * np.median(res[k])))
+        if g.sum() < 15:
+            return None
+        p, rms = fit_pass(tt[g], ff[g], c, p_init=p)
+    return p, rms, tt[g], ff[g]
+
+
 def cmd_detect(a):
     c = speed_of_sound(a.temp_c)
     x, sr = load_audio(a.audio, a.sr)
@@ -447,19 +511,32 @@ def cmd_detect(a):
     f, t, L = compute_spectrogram(x, sr, a.win, a.hop, a.notch, fmax=a.fmax * 1.6)
     print("recherche des courbes Doppler (filtre adapte)...")
     dets, _ = detect_candidates(f, t, L, c, a)
-    print(f"{len(dets)} candidats bruts ; verification par ajustement du modele...")
-    # traitement du plus fort au plus faible ; chaque passage accepte est efface du
-    # spectrogramme (avec ses harmoniques) pour ne pas etre re-detecte en morceaux
+    print(f"{len(dets)} candidats bruts ; recherche fine par groupe d'instants...")
+    # un seul ajustement par groupe de candidats proches dans le temps (meme evenement), du plus
+    # fort au plus faible ; chaque passage accepte est efface du spectrogramme avec ses harmoniques
     Lw = L.copy()
-    kept = []
+    kept, seeds = [], []
     for det in sorted(dets, key=lambda d: -d["z"]):
-        r = refine_detection(det, f, t, Lw, c, a, dur)
-        if not r:
+        if any(abs(det["t_rx"] - s0) < 40 for s0 in seeds):
             continue
+        seeds.append(det["t_rx"])
+        Lc = np.clip(Lw, -3, 15).astype(np.float32)
+        score, b, ta, tc, f0 = energy_search(Lc, f, t, c, det["t_rx"], det["f0"])
+        out = polish_pass(f, t, Lw, c, b, ta, tc, f0, dur, a.min_db, a.outlier_hz)
+        if out is None:
+            continue
+        (f0, v, d, tce), rms, tt, ff = out
+        if len(tt) < a.min_points or rms > a.max_rms:
+            continue
+        r = dict(f0_hz=f0, v_ms=v, v_kt=v / KT, d_slant_m=d, t_cpa_emit_s=tce, t_cpa_rx_s=tce + d / c,
+                 rms_hz=rms, n_points=int(len(tt)), z=det["z"], c_ms=c, duration_s=dur,
+                 t=tt.tolist(), f=ff.tolist())
         r["contrast_db"] = curve_contrast(r, f, t, Lw)
         if r["contrast_db"] < a.min_contrast:
             continue
-        r["quality"] = r["contrast_db"] * np.sqrt(r["n_points"]) / (r["rms_hz"] + 0.3)
+        r["energy_score"] = float(score)
+        # un vrai avion a helice donne une raie nette (fort contraste) bien decrite par le modele
+        r["quality"] = r["contrast_db"] - 3.0 * rms
         kept.append(r)
         mask_pass(r, f, t, Lw)
     kept.sort(key=lambda r: r["t_cpa_rx_s"])
@@ -749,7 +826,7 @@ def refine(cand, events, tracks, t_start, a):
     X, Y = np.meshgrid(g, g)
     X, Y = X.ravel(), Y.ravel()
     step_t = 3.0
-    for off in off0 + np.array([-step_t, 0, step_t]):
+    for off in off0 + np.array([-2 * step_t, -step_t, 0, step_t, 2 * step_t]):   # le pre-classement peut decaler l heure de 4 s
         s = total(X, Y, off)
         i = int(np.argmin(s))
         if s[i] < best[0]:
@@ -926,26 +1003,47 @@ def broadband_check(results, a, t_start, dur, c):
         r["bb_n"] = len(arr)
 
 
-def prescore(cands, events, tracks, t_start):
-    """Classement rapide : residu des courbes au point de l'hypothese, sans affinage.
+def prescore(cands, events, tracks, t_start, half=1200, step=600, dts=(-4.0, 0.0, 4.0), max_pts=30):
+    """Classement rapide des hypotheses. Le point d'une hypothese brute est souvent decale d'1 a 2 km
+    du vrai lieu : on teste donc une petite grille (5 x 5 points espaces de 600 m, 3 decalages d'heure)
+    autour de chacune, et on garde son meilleur point comme depart de l'affinage.
     Calcul groupe par avion et par case de ~20 km pour rester vectorise."""
-    print(f"pre-classement rapide de {len(cands)} hypotheses...")
+    print(f"pre-classement de {len(cands)} hypotheses (grille de {2 * half / 1000:.1f} km autour de chacune)...")
     c = events[0]["c_ms"]
-    score = np.zeros(len(cands))
+    g = np.arange(-half, half + 1, step)
+    GX, GY = np.meshgrid(g, g)
+    GX, GY = GX.ravel(), GY.ravel()
+    DT = np.asarray(dts, dtype=float)
+    nG, nT = len(GX), len(DT)
     lat = np.array([r["lat"] for r in cands])
     lon = np.array([r["lon"] for r in cands])
     off = np.array([r["offset"] for r in cands])
+    S = np.zeros((len(cands), nG * nT))
     for e, ev in enumerate(events):
         ks = np.array([r["tracks"][e] for r in cands])
         key = pd.DataFrame({"k": ks, "a": np.round(lat * 5), "b": np.round(lon * 5)})
         for _, idx in key.groupby(["k", "a", "b"]).indices.items():
             lat0, lon0 = lat[idx[0]], lon[idx[0]]
             x, y = to_enu(lat[idx], lon[idx], lat0, lon0)
-            rms, _ = predict_rms(ev, tracks[ks[idx[0]]], np.asarray(x), np.asarray(y), t_start + off[idx],
-                                 lat0, lon0, 0.0, c, max_pts=40)
-            score[idx] += rms ** 2
-    order = np.argsort(score)
-    return [cands[i] for i in order if np.isfinite(score[i])]
+            shape = (len(idx), nG, nT)
+            ox = np.broadcast_to(np.asarray(x)[:, None, None] + GX[None, :, None], shape).ravel()
+            oy = np.broadcast_to(np.asarray(y)[:, None, None] + GY[None, :, None], shape).ravel()
+            ot = np.broadcast_to(off[idx][:, None, None] + DT[None, None, :], shape).ravel()
+            rms, _ = predict_rms(ev, tracks[ks[idx[0]]], ox, oy, t_start + ot, lat0, lon0, 0.0, c, max_pts=max_pts)
+            S[idx] += (rms ** 2).reshape(len(idx), nG * nT)
+    best_i = S.argmin(axis=1)
+    best = S[np.arange(len(cands)), best_i]
+    out = []
+    for i in np.argsort(best):
+        if not np.isfinite(best[i]):
+            continue
+        r = dict(cands[i])
+        gi, ti = divmod(int(best_i[i]), nT)
+        r["lat"], r["lon"] = from_enu(GX[gi], GY[gi], lat[i], lon[i])
+        r["lat"], r["lon"] = float(r["lat"]), float(r["lon"])
+        r["offset"] = float(off[i] + DT[ti])
+        out.append(r)
+    return out
 
 
 def cmd_locate(a):
@@ -1304,7 +1402,7 @@ def add_detect_args(q):
     q.add_argument("--min-db", type=float, default=3)
     q.add_argument("--min-points", type=int, default=40)
     q.add_argument("--max-rms", type=float, default=1.5, help="residu max d'un passage valide (Hz)")
-    q.add_argument("--min-contrast", type=float, default=4.5, help="contraste min courbe/temoins (dB)")
+    q.add_argument("--min-contrast", type=float, default=5.0, help="contraste min courbe/temoins (dB)")
     q.add_argument("--outlier-hz", type=float, default=1.5)
     q.add_argument("--outdir", default="passes")
 
