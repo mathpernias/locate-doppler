@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 # fichiers generes par le moteur en ligne de commande
 *.part
+# reglages locaux de l application
+reglages.json

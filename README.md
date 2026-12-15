@@ -46,6 +46,10 @@ Dans la section **2. Passages d'avions** :
 - Les traces d'un jour sont publiées par adsb.lol **le lendemain** : un enregistrement fait aujourd'hui
   ne peut être analysé que demain.
 - Connaître l'heure, même à ±30 min près, réduit beaucoup les fausses pistes.
+- **Rien n'est téléchargé deux fois** : une archive déjà présente (cache `donnees_adsb/`, ou dossier indiqué
+  dans « Dossier où tu as déjà des archives adsb.lol ») est réutilisée, même hors ligne. Un téléchargement
+  interrompu reprend où il s'est arrêté. Les traces déjà converties sont réutilisées si elles couvrent la zone
+  et la période demandées : changer l'incertitude sur l'heure ne relance pas la conversion.
 - Le cache des traces se vide depuis la barre de gauche. Les analyses sont gardées dans `travaux/`.
 - Utilise l'application sur tes propres enregistrements ou des défis publics.
 

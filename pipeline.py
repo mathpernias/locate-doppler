@@ -2,6 +2,7 @@
 des traces ADS-B (adsb.lol), detection des passages, localisation."""
 import csv
 import datetime as dt
+import glob
 import gzip
 import hashlib
 import io
@@ -124,37 +125,108 @@ def list_assets(day):
     return []
 
 
-def download_day(day, progress=None):
-    """Telecharge (ou reutilise) l'archive d'un jour. progress(fraction, texte)."""
-    assets = list_assets(day)
+def _day_dir(day):
+    return os.path.join(DATA_DIR, day.strftime("%Y-%m-%d"))
+
+
+def _manifest(day):
+    return os.path.join(_day_dir(day), "complet.json")
+
+
+def local_archive(day, extra_dirs=()):
+    """Archive d'un jour deja sur le disque, sans reseau.
+    Renvoie (chemins, verifiee) : verifiee=True si un telechargement complet a ete confirme
+    (manifeste), False si des fichiers ont ete trouves sans pouvoir confirmer qu'ils sont complets."""
+    man = _manifest(day)
+    if os.path.exists(man):
+        try:
+            parts = json.load(open(man))["parts"]
+            if parts and all(os.path.isfile(p) and os.path.getsize(p) == size for p, size in parts):
+                return [p for p, _ in parts], True
+        except (ValueError, KeyError, TypeError):
+            pass
+    tag = day.strftime("%Y.%m.%d")
+    for d in [_day_dir(day), *[x for x in extra_dirs if x]]:
+        if not os.path.isdir(d):
+            continue
+        for inst in ("prod-0", "prod-1"):
+            base = os.path.join(d, f"v{tag}-planes-readsb-{inst}.tar")
+            if os.path.isfile(base):
+                return [base], False
+            parts = sorted(p for p in glob.glob(base + ".a?") if os.path.isfile(p))
+            if parts:
+                return parts, False
+    return None, False
+
+
+def day_status(day, extra_dirs=()):
+    paths, ok = local_archive(day, extra_dirs)
+    if ok:
+        return "déjà téléchargées ✓"
+    return "trouvées sur le disque" if paths else "à télécharger"
+
+
+def download_day(day, progress=None, extra_dirs=()):
+    """Archive d'un jour : reutilise ce qui est deja sur le disque (cache ou dossier donne),
+    reprend un telechargement interrompu, et ne telecharge que ce qui manque."""
+    paths, verified = local_archive(day, extra_dirs)
+    if verified:
+        if progress:
+            progress(1.0, f"Archive du {day:%d/%m/%Y} déjà téléchargée")
+        return paths
+    try:
+        assets = list_assets(day)
+    except Exception:  # noqa: BLE001
+        assets = []
     if not assets:
-        raise RuntimeError(f"Les traces du {day:%d/%m/%Y} (UTC) ne sont pas (encore) publiées par adsb.lol. "
-                           "Elles paraissent en général le lendemain : réessaie plus tard.")
-    folder = os.path.join(DATA_DIR, day.strftime("%Y-%m-%d"))
+        if paths:   # hors ligne : on utilise ce qui est la, sans pouvoir verifier
+            print(f"! impossible de vérifier l'archive du {day:%d/%m/%Y} en ligne : utilisation des fichiers locaux")
+            return paths
+        raise RuntimeError(f"Les traces du {day:%d/%m/%Y} (UTC) ne sont pas (encore) publiées par adsb.lol "
+                           "ou GitHub est injoignable. Elles paraissent en général le lendemain.")
+    folder = _day_dir(day)
     os.makedirs(folder, exist_ok=True)
+    search = [folder, *[x for x in extra_dirs if x and os.path.isdir(x)]]
     total = sum(s for _, _, s in assets) or 1
     done = 0
-    paths = []
+    final = []
     for name, url, size in assets:
-        path = os.path.join(folder, name)
-        paths.append(path)
-        if os.path.exists(path) and (not size or os.path.getsize(path) == size):
+        found = next((os.path.join(d, name) for d in search if os.path.isfile(os.path.join(d, name))
+                      and (not size or os.path.getsize(os.path.join(d, name)) == size)), None)
+        if found:
+            final.append((found, os.path.getsize(found)))
             done += size
             continue
+        path = os.path.join(folder, name)
         tmp = path + ".part"
-        with D.http_open(urllib.request.Request(url, headers=UA), timeout=60) as r, open(tmp, "wb") as fh:
-            while True:
-                chunk = r.read(4 << 20)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(min(done / total, 1.0), f"Téléchargement {day:%d/%m/%Y} : {done / 1e9:.2f} / {total / 1e9:.2f} Go")
+        start = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        if size and start >= size:
+            start = 0
+        hdr = dict(UA, Range=f"bytes={start}-") if start else UA
+        with D.http_open(urllib.request.Request(url, headers=hdr), timeout=60) as r:
+            if start and getattr(r, "status", 200) != 206:   # le serveur ignore la reprise
+                start = 0
+            done += start
+            if start:
+                print(f"reprise du téléchargement de {name} à {start / 1e6:.0f} Mo")
+            with open(tmp, "ab" if start else "wb") as fh:
+                while True:
+                    chunk = r.read(4 << 20)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(min(done / total, 1.0),
+                                 f"Téléchargement {day:%d/%m/%Y} : {done / 1e9:.2f} / {total / 1e9:.2f} Go")
+        if size and os.path.getsize(tmp) != size:
+            raise RuntimeError(f"Téléchargement incomplet de {name} : relance, il reprendra où il s'est arrêté.")
         os.replace(tmp, path)
+        final.append((path, os.path.getsize(path)))
+    json.dump({"parts": final}, open(_manifest(day), "w"), indent=1)
     if progress:
         progress(1.0, f"Archive du {day:%d/%m/%Y} prête ({total / 1e9:.1f} Go)")
-    return paths
+    return [p for p, _ in final]
 
 
 class MultiFile(io.RawIOBase):
@@ -181,24 +253,50 @@ class MultiFile(io.RawIOBase):
         return 0
 
 
-def build_tracks(t0, t1, box, max_alt_ft=28000, progress=None):
-    """CSV des traces de la zone/fenetre (en cache). box = (lat1, lon1, lat2, lon2)."""
+def _norm_box(box):
+    return (min(box[0], box[2]), max(box[0], box[2]), min(box[1], box[3]), max(box[1], box[3]))
+
+
+def cached_tracks(t0, t1, box, max_alt_ft=28000):
+    """CSV deja converti qui couvre la fenetre et la zone demandees (meme plus grand), ou None."""
+    bx = _norm_box(box)
+    folder = os.path.join(DATA_DIR, "csv")
+    best = None
+    for meta in glob.glob(os.path.join(folder, "traces_*.json")):
+        try:
+            m = json.load(open(meta))
+        except ValueError:
+            continue
+        csv_path = meta[:-5] + ".csv"
+        mb = m["box"]
+        if (os.path.isfile(csv_path) and m["t0"] <= t0 and m["t1"] >= t1 and m["max_alt_ft"] >= max_alt_ft
+                and mb[0] <= bx[0] and mb[1] >= bx[1] and mb[2] <= bx[2] and mb[3] >= bx[3]):
+            size = os.path.getsize(csv_path)
+            if best is None or size < best[0]:   # le plus petit qui convient = le plus rapide a relire
+                best = (size, csv_path)
+    return best[1] if best else None
+
+
+def build_tracks(t0, t1, box, max_alt_ft=28000, progress=None, extra_dirs=()):
+    """CSV des traces de la zone/fenetre. Reutilise un CSV deja converti qui couvre la demande,
+    sinon convertit depuis l'archive du jour (elle-meme reutilisee si deja telechargee)."""
+    hit = cached_tracks(t0, t1, box, max_alt_ft)
+    if hit:
+        if progress:
+            progress(1.0, "Traces déjà converties pour cette zone et cette période (cache)")
+        return hit
     days = utc_days(t0, t1)
     key = hashlib.md5(json.dumps([str(days), round(t0 / 60), round(t1 / 60), box, max_alt_ft]).encode()).hexdigest()[:12]
     out_csv = os.path.join(DATA_DIR, "csv", f"traces_{key}.csv")
-    if os.path.exists(out_csv):
-        if progress:
-            progress(1.0, "Traces déjà converties (cache)")
-        return out_csv
     os.makedirs(os.path.dirname(out_csv), exist_ok=True)
-    bx = (min(box[0], box[2]), max(box[0], box[2]), min(box[1], box[3]), max(box[1], box[3]))
+    bx = _norm_box(box)
     tmp = out_csv + ".part"
     n_pts = 0
     with open(tmp, "w", newline="") as out:
         w = csv.writer(out)
         w.writerow(D.TRACK_COLUMNS)
         for day in days:
-            parts = download_day(day, progress)
+            parts = download_day(day, progress, extra_dirs)
             mf = MultiFile(parts)
             with tarfile.open(fileobj=io.BufferedReader(mf, 8 << 20), mode="r|*") as tf:
                 for k, m in enumerate(tf):
@@ -218,6 +316,8 @@ def build_tracks(t0, t1, box, max_alt_ft=28000, progress=None):
                         progress(mf.pos / mf.total, f"Conversion {day:%d/%m/%Y} : {mf.pos / 1e9:.1f} / "
                                  f"{mf.total / 1e9:.1f} Go lus, {n_pts:,} points gardés".replace(",", " "))
     os.replace(tmp, out_csv)
+    json.dump(dict(t0=t0, t1=t1, box=bx, max_alt_ft=max_alt_ft, days=[str(d) for d in days]),
+              open(out_csv[:-4] + ".json", "w"))
     if progress:
         progress(1.0, f"{n_pts:,} points d'avions dans la zone".replace(",", " "))
     return out_csv
@@ -304,11 +404,13 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
 
 # --------------------------------------------------------------------------- localisation
 def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
-           max_refine=300, auto_elev=True):
+           max_refine=300, auto_elev=True, box=None):
     out = os.path.join(job_dir, "candidats.csv")
     args = ["locate", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
             "--start-uncert", uncert_s, "--temp-c", temp_c, "--max-refine", max_refine, "--top", 10,
             "--match-radius", 3000, "--time-tol", 8, "-o", out]
+    if box:   # le CSV peut couvrir une zone plus grande (cache reutilise)
+        args += ["--bbox", ",".join(str(v) for v in box)]
     if props_only:
         args.append("--props-only")
     if not auto_elev:

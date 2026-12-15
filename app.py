@@ -109,6 +109,21 @@ with st.sidebar:
     n_auto = st.select_slider("Passages utilisés en automatique", [2, 3], 2)
     auto_run = st.checkbox("Lancer automatiquement au dépôt du fichier", True)
     st.divider()
+    cfg_path = os.path.join(P.ROOT, "reglages.json")
+    try:
+        cfg = json.load(open(cfg_path))
+    except (OSError, ValueError):
+        cfg = {}
+    arch_dir = st.text_input("Dossier où tu as déjà des archives adsb.lol (optionnel)",
+                             cfg.get("archives_dir", ""), placeholder=r"ex. C:\Users\moi\Downloads",
+                             help="Fichiers v2026.09.08-planes-readsb-prod-0.tar.aa / .ab… déjà téléchargés à la "
+                                  "main : ils sont utilisés tels quels, sans retéléchargement.").strip().strip('"')
+    if arch_dir != cfg.get("archives_dir", ""):
+        cfg["archives_dir"] = arch_dir
+        json.dump(cfg, open(cfg_path, "w"))
+    if arch_dir and not os.path.isdir(arch_dir):
+        st.caption(":orange[Dossier introuvable]")
+    extra_dirs = (arch_dir,) if arch_dir and os.path.isdir(arch_dir) else ()
     used = folder_size(P.DATA_DIR) / 1e9 if os.path.isdir(P.DATA_DIR) else 0
     st.caption(f"Cache des traces : {used:.1f} Go dans `{os.path.basename(P.DATA_DIR)}`")
     if st.button("Vider le cache des traces", disabled=used == 0):
@@ -172,8 +187,11 @@ if guess is not None:
 t_lo = center_utc.timestamp() - uncert - 900
 t_hi = center_utc.timestamp() + uncert + dur + 900
 days = P.utc_days(t_lo, t_hi)
-st.caption(f"Traces nécessaires : {', '.join(d.strftime('%d/%m/%Y') for d in days)} (UTC), "
-           f"environ 4 Go par jour, gardées en cache.")
+day_txt = ", ".join(f"{d:%d/%m/%Y} ({P.day_status(d, extra_dirs)})" for d in days)
+conv = P.cached_tracks(t_lo, t_hi, box)
+st.caption(f"Traces nécessaires (jours UTC) : {day_txt}. Environ 4 Go par jour, gardées en cache."
+           + (" Traces déjà converties pour cette zone et cette période : la localisation démarrera tout de suite."
+              if conv else ""))
 
 # --------------------------------------------------------------------------- 3. execution
 def ensure_tracks():
@@ -181,7 +199,8 @@ def ensure_tracks():
     if S.get("tracks_key") != key or not os.path.exists(S.get("tracks_csv", "")):
         bar = st.progress(0.0, "Préparation des traces…")
         S.tracks_csv = step("Téléchargement et conversion des traces ADS-B", P.build_tracks, t_lo, t_hi, box,
-                            progress=lambda f, txt: bar.progress(min(max(f, 0.0), 1.0), txt))
+                            progress=lambda f, txt: bar.progress(min(max(f, 0.0), 1.0), txt),
+                            extra_dirs=extra_dirs)
         S.tracks_key = key
 
 
@@ -193,7 +212,7 @@ def run_locate(pass_files):
     ensure_tracks()
     S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
                                  S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
-                                 props_only=props_only, max_refine=max_refine)
+                                 props_only=props_only, max_refine=max_refine, box=box)
 
 
 go = st.button("▶ Lancer l'analyse complète", type="primary")
