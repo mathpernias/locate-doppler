@@ -316,3 +316,92 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
     run_cli(args)
     res = pd.read_csv(out) if os.path.exists(out) else pd.DataFrame()
     return res, out.replace(".csv", "_best.png")
+
+
+# --------------------------------------------------------------------------- figures lisibles
+def spec_data(audio):
+    """Spectrogramme de tout l'audio (0-1000 Hz, 0,25 s), garde en memoire pour les vues."""
+    x, sr = D.load_audio(audio, 4000)
+    f, t, L = D.compute_spectrogram(x, sr, 1.0, 0.25, fmax=1000)
+    return dict(f=f, t=t, L=L.astype(np.float16), dur=len(x) / sr)
+
+
+def pass_label(name):
+    if name.startswith("pass_"):
+        return "P" + name[5:]
+    if name.startswith("manuel_"):
+        return "M" + name.split("_")[1]
+    return name
+
+
+def _mmss(v, _=None):
+    v = max(0, int(round(v)))
+    return f"{v // 3600}:{v % 3600 // 60:02d}:{v % 60:02d}" if v >= 3600 else f"{v // 60}:{v % 60:02d}"
+
+
+def _draw(ax, spec, t0, t1, fmin, fmax, passes, vmax=None, fontsize=9):
+    from matplotlib.ticker import FuncFormatter
+    f, t, L = spec["f"], spec["t"], spec["L"]
+    fi = (f >= fmin) & (f <= fmax)
+    ti = (t >= t0) & (t <= t1)
+    img = L[np.ix_(fi, ti)].astype(np.float32)
+    if vmax is None:
+        vmax = float(np.percentile(img, 99.5)) if img.size else 10
+    if img.size:
+        ax.imshow(img, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=vmax,
+                  extent=[t[ti][0], t[ti][-1], f[fi][0], f[fi][-1]], interpolation="nearest")
+    for p in passes:
+        if p["tmax"] < t0 or p["tmin"] > t1:
+            continue
+        tm = np.linspace(max(p["tmin"], t0), min(p["tmax"], t1), 300)
+        fm = D.doppler_model(tm, p["f0"], p["v"], p["d"], p["tc"], p["c"])
+        col = "#00e5ff" if p["used"] else "#bdbdbd"
+        ax.plot(tm, fm, "--", color=col, lw=1.6 if p["used"] else 1.0)
+        tx = min(max(p["tcpa"], t0), t1)
+        fy = float(D.doppler_model(np.array([tx]), p["f0"], p["v"], p["d"], p["tc"], p["c"])[0])
+        if fmin < fy * 1.06 < fmax:
+            ax.text(tx, fy * 1.06, p["label"], color="black", fontsize=fontsize, fontweight="bold",
+                    ha="center", va="bottom", bbox=dict(boxstyle="round,pad=0.15", fc=col, ec="none"))
+    ax.set_xlim(t0, t1)
+    ax.set_ylim(fmin, fmax)
+    ax.xaxis.set_major_formatter(FuncFormatter(_mmss))
+    ax.set_ylabel("Hz")
+    return vmax
+
+
+def fig_overview(spec, passes, row_s=600, fmin=30, fmax=450):
+    """Vue d'ensemble decoupee en lignes de 10 min, passages detectes surlignes."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    dur = spec["dur"]
+    rows = max(1, int(np.ceil(dur / row_s - 0.01)))   # 60 min 0,3 s -> 6 lignes, pas 7
+    fig, axs = plt.subplots(rows, 1, figsize=(14, 1.9 * rows + 0.5), squeeze=False)
+    f = spec["f"]
+    sub = spec["L"][(f >= fmin) & (f <= fmax), ::8].astype(np.float32)
+    vmax = float(np.percentile(sub, 99.5)) if sub.size else 10
+    for i in range(rows):
+        _draw(axs[i][0], spec, i * row_s, (i + 1) * row_s, fmin, fmax, passes, vmax, fontsize=8)
+    axs[-1][0].set_xlabel("temps (min:s)")
+    fig.tight_layout(h_pad=0.4)
+    return fig
+
+
+def fig_zoom(spec, t0, t1, fmin, fmax, passes):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(14, 4.2))
+    _draw(ax, spec, t0, t1, fmin, fmax, passes, fontsize=10)
+    ax.set_xlabel("temps (min:s)")
+    fig.tight_layout()
+    return fig
+
+
+def passes_for_plot(passes, name_fn):
+    out = []
+    for r in passes:
+        out.append(dict(label=pass_label(name_fn(r)), used=bool(r.get("utiliser")), f0=r["f0_hz"], v=r["v_ms"],
+                        d=r["d_slant_m"], tc=r["t_cpa_emit_s"], c=r["c_ms"], tcpa=r["t_cpa_rx_s"],
+                        tmin=float(min(r["t"])), tmax=float(max(r["t"]))))
+    return out

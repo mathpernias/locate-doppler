@@ -4,6 +4,8 @@ Lancement : python -m streamlit run app.py   (ou double-clic sur Lancer.bat)"""
 import contextlib
 import datetime as dt
 import hashlib
+import io
+import json
 import math
 import os
 import shutil
@@ -173,15 +175,6 @@ days = P.utc_days(t_lo, t_hi)
 st.caption(f"Traces nécessaires : {', '.join(d.strftime('%d/%m/%Y') for d in days)} (UTC), "
            f"environ 4 Go par jour, gardées en cache.")
 
-with st.expander("Spectrogramme complet de l'audio"):
-    png = os.path.join(S.job, "spectrogramme.png")
-    if not os.path.exists(png):
-        quick("Calcul du spectrogramme", P.spectro, S.audio, png, fmin=30, fmax=600)
-    if os.path.exists(png):
-        st.image(png, use_container_width=True)
-    st.caption("Les passages d'avions à hélice sont des courbes qui descendent en S sur 1 à 3 minutes.")
-
-
 # --------------------------------------------------------------------------- 3. execution
 def ensure_tracks():
     key = (round(t_lo), round(t_hi), tuple(box))
@@ -216,18 +209,48 @@ if go or (auto_run and S.pop("just_uploaded", False) and not unknown):
 
 # --------------------------------------------------------------------------- 4. passages
 st.subheader("2. Passages d'avions")
-if S.get("det_png") and os.path.exists(S.det_png):
-    st.image(S.det_png, use_container_width=True,
-             caption="Courbes détectées automatiquement (pointillés) sur le spectrogramme.")
+
+
 def pname(r):
     return os.path.basename(r["fichier"]).replace(".json", "")
 
 
+@st.cache_resource(max_entries=2, show_spinner="Calcul du spectrogramme…")
+def get_spec(path, mtime):
+    return P.spec_data(path)
+
+
+def fig_png(fig):
+    import matplotlib.pyplot as plt
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=90)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+@st.cache_data(max_entries=10, show_spinner=False)
+def overview_png(path, mtime, pj):
+    return fig_png(P.fig_overview(get_spec(path, mtime), json.loads(pj)))
+
+
+@st.cache_data(max_entries=30, show_spinner=False)
+def zoom_png(path, mtime, t0, t1, fmin, fmax, pj):
+    return fig_png(P.fig_zoom(get_spec(path, mtime), t0, t1, fmin, fmax, json.loads(pj)))
+
+
+mtime = os.path.getmtime(S.audio)
+spec = get_spec(S.audio, mtime)
+plot_passes = P.passes_for_plot(S.passes, pname)
+pj = json.dumps(plot_passes)
+st.image(overview_png(S.audio, mtime, pj), use_container_width=True)
+st.caption("Vue d'ensemble, une ligne = 10 min. Un passage d'avion à hélice est une courbe qui descend en S "
+           "sur 1 à 3 min. Bleu : passages utilisés ; gris : détectés mais non utilisés.")
+
 if S.passes:
     tab = pd.DataFrame([{
-        "passage": pname(r),
+        "passage": P.pass_label(pname(r)),
         "utilisé": "✔" if r.get("utiliser") else "",
-        "instant (s)": round(r["t_cpa_rx_s"], 1),
+        "moment": P._mmss(r["t_cpa_rx_s"]),
         "vitesse (kt)": round(r["v_kt"]),
         "distance min (m)": round(r["d_slant_m"]),
         "résidu (Hz)": round(r["rms_hz"], 2),
@@ -235,45 +258,62 @@ if S.passes:
         "origine": "manuel" if r.get("manuel") else "auto",
     } for r in S.passes])
     st.dataframe(tab, hide_index=True, use_container_width=True)
-    names = [pname(r) for r in S.passes]
-    chosen = st.multiselect("Passages utilisés pour la localisation", names,
-                            default=[pname(r) for r in S.passes if r.get("utiliser")],
+    labels = {P.pass_label(pname(r)): r for r in S.passes}
+    chosen = st.multiselect("Passages utilisés pour la localisation", list(labels),
+                            default=[k for k, r in labels.items() if r.get("utiliser")],
                             key=f"sel_{S.get('sel_version', 0)}")
-    for r in S.passes:
-        r["utiliser"] = pname(r) in chosen
+    for k, r in labels.items():
+        r["utiliser"] = k in chosen
     st.caption("La détection automatique peut se tromper (bourdonnements de machines, voitures) : "
-               "retire les passages douteux et ajoute les bons à la main si besoin.")
+               "retire les passages douteux et ajoute les bons à la main avec le zoom ci-dessous.")
 elif S.get("det_png"):
-    st.warning("Aucun passage net détecté automatiquement.")
+    st.warning("Aucun passage net détecté automatiquement : repère les courbes avec le zoom ci-dessous.")
 
-if st.toggle("Ajouter un passage à la main", key="manual_open",
-             value=bool(S.get("det_png")) and len(S.passes) < 2):
-    st.write("Repère une courbe en S dans le spectrogramme, puis encadre-la (début/fin en secondes, "
-             "fréquences min/max de la courbe la plus basse).")
-    a1, a2, a3, a4 = st.columns(4)
-    mt0 = a1.number_input("Début (s)", 0.0, float(dur), 0.0, 10.0)
-    mt1 = a2.number_input("Fin (s)", 0.0, float(dur), min(float(dur), 240.0), 10.0)
-    mf0 = a3.number_input("Fréquence min (Hz)", 20.0, 1500.0, 60.0, 5.0)
-    mf1 = a4.number_input("Fréquence max (Hz)", 20.0, 1500.0, 200.0, 5.0)
-    b1, b2 = st.columns(2)
-    if b1.button("Afficher cette zone du spectrogramme"):
-        z = os.path.join(S.job, f"zoom_{int(mt0)}_{int(mt1)}.png")
-        if quick("Zoom", P.spectro, S.audio, z, max(0, mt0 - 30), min(dur, mt1 + 30), max(20, mf0 - 30), mf1 + 30):
-            S.zoom_png = z
-    if b2.button("Ajouter ce passage", disabled=mt1 - mt0 < 30 or mf1 - mf0 < 10):
-        out = quick("Ajustement du passage", P.manual_pass, S.audio, S.job, mt0, mt1, mf0, mf1, temp_c)
-        if out:
-            r, png = out
-            r["utiliser"] = True
-            if not any(p.get("manuel") for p in S.passes):   # 1er passage manuel : on decoche l'automatique
-                for p in S.passes:
-                    p["utiliser"] = False
-            S.passes = [p for p in S.passes if p["fichier"] != r["fichier"]] + [r]
-            S.sel_version = S.get("sel_version", 0) + 1
-            S.zoom_png = png
-            st.rerun()
-    if S.get("zoom_png") and os.path.exists(S.zoom_png):
-        st.image(S.zoom_png, use_container_width=True)
+# ---- zoom + ajout manuel
+st.markdown("**Zoom** — resserre la fenêtre autour d'une courbe en S pour la vérifier ou l'ajouter.")
+dur_s = float(spec["dur"])
+if "zoom_t" not in S:
+    S.zoom_t = (0.0, min(dur_s, 300.0))
+    S.zoom_f = (30, 400)
+
+
+def goto_pass():
+    k = S.get("goto")
+    found = {P.pass_label(pname(x)): x for x in S.get("passes", [])}
+    if k and k in found:
+        r = found[k]
+        S.zoom_t = (max(0.0, float(min(r["t"])) - 40), min(dur_s, float(max(r["t"])) + 40))
+        fr = [float(min(r["f"])), float(max(r["f"]))]
+        S.zoom_f = (max(20, int(fr[0] * 0.8) // 5 * 5), min(1000, int(fr[1] * 1.2) // 5 * 5 + 5))
+
+
+labels_all = {P.pass_label(pname(r)): r for r in S.passes}
+z1, z2 = st.columns([3, 1])
+z1.slider("Temps (s)", 0.0, dur_s, step=5.0, key="zoom_t")
+z2.selectbox("Aller au passage", ["—"] + list(labels_all), key="goto", on_change=goto_pass)
+st.slider("Fréquences (Hz)", 20, 1000, step=5, key="zoom_f")
+zt, zf = S.zoom_t, S.zoom_f
+if zt[1] - zt[0] >= 10 and zf[1] - zf[0] >= 10:
+    st.image(zoom_png(S.audio, mtime, zt[0], zt[1], zf[0], zf[1], pj), use_container_width=True)
+add = st.button("➕ Ajouter la courbe de cette fenêtre comme passage",
+                disabled=zt[1] - zt[0] < 30 or zf[1] - zf[0] < 10,
+                help="Encadre une seule courbe en S (la plus basse s'il y a des harmoniques), de son début "
+                     "à sa fin, sans trop de bourdonnements plats dans la fenêtre.")
+if add:
+    out = quick("Ajustement du passage", P.manual_pass, S.audio, S.job, zt[0], zt[1], zf[0], zf[1], temp_c)
+    if out:
+        r, png = out
+        r["utiliser"] = True
+        if not any(p.get("manuel") for p in S.passes):   # 1er passage manuel : on decoche l'automatique
+            for p in S.passes:
+                p["utiliser"] = False
+        S.passes = [p for p in S.passes if p["fichier"] != r["fichier"]] + [r]
+        S.sel_version = S.get("sel_version", 0) + 1
+        S.manual_png = png
+        st.rerun()
+if S.get("manual_png") and os.path.exists(S.manual_png):
+    st.image(S.manual_png, caption="Dernier passage ajouté à la main : la courbe blanche doit suivre les points.",
+             width=700)
 
 if S.passes and st.button("🔁 Relancer la localisation avec les passages cochés"):
     run_locate([r["fichier"] for r in S.passes if r.get("utiliser")])

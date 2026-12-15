@@ -32,9 +32,11 @@ Dépose un enregistrement audio : l'application retrouve où il a été fait en 
 Les bourdonnements de machines ou les voitures peuvent créer de faux « passages ».
 Dans la section **2. Passages d'avions** :
 
-- ouvre le spectrogramme complet et repère les vraies courbes en S qui descendent sur 1 à 3 minutes ;
-- active **Ajouter un passage à la main**, puis encadre chaque courbe (début/fin en secondes,
-  fréquences min/max de la courbe la plus basse) et clique sur **Ajouter ce passage** ;
+- la **vue d'ensemble** montre tout l'enregistrement, une ligne par tranche de 10 min. Les passages
+  détectés sont surlignés (bleu : utilisés, gris : non utilisés) ;
+- repère les vraies courbes en S qui descendent sur 1 à 3 minutes ;
+- avec le **zoom** (curseurs de temps et de fréquences, ou « Aller au passage »), encadre une seule courbe,
+  la plus basse s'il y a des harmoniques, puis clique sur **Ajouter la courbe de cette fenêtre comme passage** ;
 - garde au moins 2 passages d'avions volant dans des directions différentes, puis clique sur
   **Relancer la localisation**.
 
