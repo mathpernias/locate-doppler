@@ -791,6 +791,43 @@ def silence_check(res, events, tracks, t_start, a):
     return loud
 
 
+def _ssl_contexts():
+    """Contextes TLS a essayer dans l'ordre : Python par defaut, magasin de certificats du
+    systeme (truststore : marche derriere un proxy d'entreprise), puis certifi a jour."""
+    import ssl
+    ctxs = [None]
+    try:
+        import truststore
+        ctxs.append(truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    except Exception:
+        pass
+    try:
+        import certifi
+        ctxs.append(ssl.create_default_context(cafile=certifi.where()))
+    except Exception:
+        pass
+    return ctxs
+
+
+def http_open(req, timeout=30):
+    """urllib.request.urlopen qui reessaie avec d'autres certificats en cas d'erreur TLS."""
+    import ssl
+    import urllib.error
+    import urllib.request
+    last = None
+    for ctx in _ssl_contexts():
+        try:
+            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                last = e
+                continue
+            raise
+    raise urllib.error.URLError(
+        f"{last.reason} -- verifie l'heure de ton PC ; sur un reseau d'entreprise, "
+        "essaie depuis un autre reseau ou fais `pip install --upgrade certifi truststore`")
+
+
 def fetch_elevations(lats, lons):
     """Altitude du sol (m) via l'API Open-Meteo (Copernicus DEM GLO-90, 90 m). None si hors ligne."""
     import urllib.request
@@ -801,7 +838,7 @@ def fetch_elevations(lats, lons):
         url = f"https://api.open-meteo.com/v1/elevation?latitude={la}&longitude={lo}"
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(url, timeout=20) as r:
+                with http_open(url, timeout=20) as r:
                     out += json.load(r)["elevation"]
                 break
             except Exception as e:

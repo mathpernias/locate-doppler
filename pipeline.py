@@ -86,7 +86,7 @@ def utc_days(t0, t1):
 def _head(url):
     req = urllib.request.Request(url, method="HEAD", headers=UA)
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with D.http_open(req, timeout=30) as r:
             return int(r.headers.get("Content-Length") or 0)
     except Exception:
         return None
@@ -100,7 +100,7 @@ def list_assets(day):
         tag = f"v{tagday}-planes-readsb-{inst}"
         try:   # 1) API GitHub
             req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=UA)
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with D.http_open(req, timeout=30) as r:
                 rel = json.load(r)
             assets = sorted([(a["name"], a["browser_download_url"], a["size"]) for a in rel.get("assets", [])
                              if ".tar" in a["name"]])
@@ -142,7 +142,7 @@ def download_day(day, progress=None):
             done += size
             continue
         tmp = path + ".part"
-        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r, open(tmp, "wb") as fh:
+        with D.http_open(urllib.request.Request(url, headers=UA), timeout=60) as r, open(tmp, "wb") as fh:
             while True:
                 chunk = r.read(4 << 20)
                 if not chunk:
