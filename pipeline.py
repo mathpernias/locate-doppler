@@ -9,7 +9,9 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
+import time
 import tarfile
 import urllib.request
 
@@ -82,6 +84,17 @@ def utc_days(t0, t1):
         out.append(d0)
         d0 += dt.timedelta(days=1)
     return out
+
+
+def track_window(center_ts, uncert, dur, margin=900.0):
+    """Fenetre des traces a lire et jours UTC necessaires. La marge (avions qui arrivent ou repartent
+    autour de l'enregistrement) ne fait pas charger un jour d'archive de plus a elle seule :
+    on ne garde que les jours qui chevauchent vraiment la periode possible de l'enregistrement."""
+    core_lo, core_hi = center_ts - uncert, center_ts + uncert + dur
+    days = utc_days(core_lo, core_hi - 0.001)   # fin exactement a minuit : pas de jour suivant
+    day0 = dt.datetime.combine(days[0], dt.time(0), dt.timezone.utc).timestamp()
+    day1 = dt.datetime.combine(days[-1], dt.time(0), dt.timezone.utc).timestamp() + 86400
+    return max(core_lo - margin, day0), min(core_hi + margin, day1 - 0.001), days
 
 
 def _head(url):
@@ -323,6 +336,175 @@ def build_tracks(t0, t1, box, max_alt_ft=28000, progress=None, extra_dirs=()):
     return out_csv
 
 
+# --------------------------------------------------------------------------- cache Parquet (rapide)
+# Chaque jour d'archive est converti UNE fois par grande region, en parallele, dans des fichiers
+# Parquet ranges par heure. Une recherche ne lit ensuite que les heures et la zone utiles.
+SUPER_REGIONS = {
+    "amerique_du_nord": (5.0, -170.0, 75.0, -50.0),
+    "europe": (25.0, -30.0, 72.0, 50.0),
+    "monde": (-90.0, -180.0, 90.0, 180.0),
+}
+STORE_MAX_ALT_FT = 28000
+
+
+def super_region(box):
+    """Plus petite grande region qui contient la zone demandee."""
+    bx = _norm_box(box)
+    for name, sb in SUPER_REGIONS.items():
+        s = _norm_box(sb)
+        if s[0] <= bx[0] and s[1] >= bx[1] and s[2] <= bx[2] and s[3] >= bx[3]:
+            return name
+    return "monde"
+
+
+def _store_dir(region, day):
+    return os.path.join(DATA_DIR, "parquet", region, day.strftime("%Y-%m-%d"))
+
+
+def store_ready(region, day):
+    return os.path.exists(os.path.join(_store_dir(region, day), "_complet.json"))
+
+
+def _loads(raw):
+    try:
+        import orjson
+        return orjson.loads(raw)
+    except ImportError:
+        return json.loads(raw)
+
+
+def _decode_batch(job):
+    """Travail d'un processus : decompresse et decode un lot de traces, renvoie des colonnes."""
+    blobs, bx, max_alt_ft = job
+    rows = []
+    for name, raw in blobs:
+        try:
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            d = _loads(raw)
+        except Exception:  # noqa: BLE001
+            continue
+        rows.extend(D.trace_rows(d, name, -np.inf, np.inf, bx, max_alt_ft))
+    if not rows:
+        return None
+    cols = list(zip(*rows))
+    num = lambda c: np.array([np.nan if v is None else v for v in c], dtype=np.float64)
+    return {"time": np.array(cols[0], dtype=np.float64), "icao24": list(cols[1]), "callsign": list(cols[2]),
+            "type": list(cols[3]), "lat": num(cols[4]), "lon": num(cols[5]), "alt_baro_ft": num(cols[6]),
+            "alt_geom_ft": num(cols[7]), "gs_kt": num(cols[8]), "track_deg": num(cols[9])}
+
+
+def default_workers():
+    return max(1, (os.cpu_count() or 2) - 1)
+
+
+def build_store(day, region, progress=None, extra_dirs=(), workers=None):
+    """Convertit l'archive d'un jour en Parquet pour une grande region (une seule fois)."""
+    import multiprocessing as mp
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    folder = _store_dir(region, day)
+    if store_ready(region, day):
+        return folder
+    parts = download_day(day, progress, extra_dirs)
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    bx = _norm_box(SUPER_REGIONS[region])
+    day0 = dt.datetime.combine(day, dt.time(0), dt.timezone.utc).timestamp()
+    workers = workers or default_workers()
+    buffers = {h: [] for h in range(24)}
+    counts = {h: 0 for h in range(24)}
+    nfile = {h: 0 for h in range(24)}
+    total_pts = 0
+
+    def flush(h):
+        if not buffers[h]:
+            return
+        tbl = pa.concat_tables(buffers[h])
+        hd = os.path.join(folder, f"h{h:02d}")
+        os.makedirs(hd, exist_ok=True)
+        pq.write_table(tbl.sort_by("time"), os.path.join(hd, f"part{nfile[h]:03d}.parquet"), compression="zstd")
+        nfile[h] += 1
+        buffers[h], counts[h] = [], 0
+
+    def absorb(res):
+        nonlocal total_pts
+        if res is None:
+            return
+        hours = np.clip(((res["time"] - day0) // 3600).astype(int), 0, 23)
+        tbl = pa.table(res)
+        for h in np.unique(hours):
+            idx = np.nonzero(hours == h)[0]
+            buffers[h].append(tbl.take(pa.array(idx)))
+            counts[h] += len(idx)
+            if counts[h] > 1_500_000:
+                flush(h)
+        total_pts += len(hours)
+
+    mf = MultiFile(parts)
+    t_start = time.time()
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex, \
+            tarfile.open(fileobj=io.BufferedReader(mf, 8 << 20), mode="r|*") as tf:
+        pending, batch, size = set(), [], 0
+        last = 0.0
+        for m in tf:
+            if not (m.isfile() and "trace_full_" in m.name):
+                continue
+            batch.append((os.path.basename(m.name), tf.extractfile(m).read()))
+            size += m.size
+            if size > 8 << 20:
+                pending.add(ex.submit(_decode_batch, (batch, bx, STORE_MAX_ALT_FT)))
+                batch, size = [], 0
+                while len(pending) >= 3 * workers:   # limite la memoire en vol
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fu in done:
+                        absorb(fu.result())
+            if progress and time.time() - last > 1:
+                last = time.time()
+                el = last - t_start
+                frac = mf.pos / mf.total
+                eta = el / frac * (1 - frac) if frac > 0.02 else None
+                pts = f"{total_pts:,}".replace(",", " ")
+                progress(frac, f"Conversion {day:%d/%m/%Y} ({workers} cœurs) : {mf.pos / 1e9:.1f} / {mf.total / 1e9:.1f} Go, "
+                               f"{pts} points"
+                         + (f", encore ~{eta / 60:.0f} min" if eta else ""))
+        if batch:
+            pending.add(ex.submit(_decode_batch, (batch, bx, STORE_MAX_ALT_FT)))
+        for fu in pending:
+            absorb(fu.result())
+    for h in range(24):
+        flush(h)
+    json.dump(dict(points=total_pts, region=region, day=str(day), seconds=round(time.time() - t_start)),
+              open(os.path.join(folder, "_complet.json"), "w"))
+    if progress:
+        progress(1.0, f"{day:%d/%m/%Y} converti : {total_pts:,} points en {time.time() - t_start:.0f} s".replace(",", " "))
+    return folder
+
+
+def build_tracks_fast(t0, t1, box, progress=None, extra_dirs=(), workers=None):
+    """Prepare la lecture des traces : convertit au besoin les jours (une fois par grande region) et
+    renvoie une liste (.lst) des seuls fichiers horaires qui couvrent [t0, t1]."""
+    region = super_region(box)
+    files = []
+    for day in utc_days(t0, t1):
+        folder = build_store(day, region, progress, extra_dirs, workers)
+        day0 = dt.datetime.combine(day, dt.time(0), dt.timezone.utc).timestamp()
+        for h in range(24):
+            if day0 + (h + 1) * 3600 >= t0 and day0 + h * 3600 <= t1:
+                files += sorted(glob.glob(os.path.join(folder, f"h{h:02d}", "*.parquet")))
+    sel = os.path.join(DATA_DIR, "selections")
+    os.makedirs(sel, exist_ok=True)
+    key = hashlib.md5(json.dumps([files, round(t0), round(t1)]).encode()).hexdigest()[:12]
+    lst = os.path.join(sel, f"traces_{key}.lst")
+    with open(lst, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(files))
+    if progress:
+        progress(1.0, f"Traces prêtes ({len(files)} fichiers horaires)")
+    return lst
+
+
 # --------------------------------------------------------------------------- analyse audio
 def run_cli(args):
     a = D.build_parser().parse_args([str(x) for x in args])
@@ -386,13 +568,13 @@ def annotate_passes(passes, n_auto=2, min_gap=120):
     return chosen
 
 
-def detect(audio, job_dir, temp_c=15):
+def detect(audio, job_dir, temp_c=15, workers=1):
     outdir = os.path.join(job_dir, "passages")
     if os.path.isdir(outdir):   # efface les passages automatiques d'une analyse precedente (garde les manuels)
         for f in os.listdir(outdir):
             if f.startswith("pass_") and f.endswith((".json", ".png")):
                 os.remove(os.path.join(outdir, f))
-    run_cli(["detect", audio, "--outdir", outdir, "--temp-c", temp_c])
+    run_cli(["detect", audio, "--outdir", outdir, "--temp-c", temp_c, "--workers", workers])
     passes = []
     for f in sorted(os.listdir(outdir)):
         if f.startswith("pass_") and f.endswith(".json"):
@@ -457,7 +639,7 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
 
 # --------------------------------------------------------------------------- localisation
 def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
-           max_refine=300, auto_elev=True, box=None, same_aircraft=False):
+           max_refine=300, auto_elev=True, box=None, same_aircraft=False, workers=1):
     out = os.path.join(job_dir, "candidats.csv")
     args = ["locate", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
             "--start-uncert", uncert_s, "--temp-c", temp_c, "--max-refine", max_refine, "--top", 10,
@@ -468,6 +650,7 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
         args.append("--props-only")
     if same_aircraft:
         args.append("--allow-same-aircraft")
+    args += ["--workers", workers]
     if not auto_elev:
         args.append("--no-auto-elev")
     run_cli(args)

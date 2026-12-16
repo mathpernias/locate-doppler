@@ -109,6 +109,8 @@ with st.sidebar:
                                   help="Plus = plus sûr mais plus lent.")
     n_auto = st.select_slider("Passages proposés automatiquement", [2, 3], 2)
     auto_run = st.checkbox("Lancer l'analyse au dépôt du fichier", True)
+    workers = st.slider("Cœurs utilisés", 1, os.cpu_count() or 2, P.default_workers(),
+                        help="Pour la conversion des traces, la détection et l'affinage.")
     no_review = st.checkbox("Localiser sans me faire vérifier les passages", False,
                             help="Déconseillé : la détection automatique se trompe souvent sur les vrais "
                                  "enregistrements (bourdonnements, voitures).")
@@ -133,6 +135,13 @@ with st.sidebar:
     extra_dirs = (arch_dir,) if arch_dir and os.path.isdir(arch_dir) else ()
     used = folder_size(P.DATA_DIR) / 1e9 if os.path.isdir(P.DATA_DIR) else 0
     st.caption(f"Cache des traces : {used:.1f} Go dans `{os.path.basename(P.DATA_DIR)}`")
+    old_csv = os.path.join(P.DATA_DIR, "csv")
+    if os.path.isdir(old_csv):
+        old = folder_size(old_csv) / 1e9
+        if st.button(f"Supprimer l'ancien cache CSV ({old:.1f} Go)",
+                     help="Les traces sont maintenant gardées dans un format bien plus compact (Parquet)."):
+            shutil.rmtree(old_csv, ignore_errors=True)
+            st.rerun()
     if st.button("Vider le cache des traces", disabled=used == 0):
         shutil.rmtree(P.DATA_DIR, ignore_errors=True)
         st.rerun()
@@ -191,23 +200,30 @@ else:
     uncert = uncert_min * 60.0
 if guess is not None:
     st.caption(f"Heure proposée : {guess:%d/%m/%Y %H:%M:%S} ({why}).")
-t_lo = center_utc.timestamp() - uncert - 900
-t_hi = center_utc.timestamp() + uncert + dur + 900
-days = P.utc_days(t_lo, t_hi)
-day_txt = ", ".join(f"{d:%d/%m/%Y} ({P.day_status(d, extra_dirs)})" for d in days)
-conv = P.cached_tracks(t_lo, t_hi, box)
-st.caption(f"Traces nécessaires (jours UTC) : {day_txt}. Environ 4 Go par jour, gardées en cache."
-           + (" Traces déjà converties pour cette zone et cette période : la localisation démarrera tout de suite."
-              if conv else ""))
+t_lo, t_hi, days = P.track_window(center_utc.timestamp(), uncert, dur)
+region = P.super_region(box)
+
+
+def day_label(d):
+    if P.store_ready(region, d):
+        return "converties ✓"
+    return P.day_status(d, extra_dirs)
+
+
+day_txt = ", ".join(f"{d:%d/%m/%Y} ({day_label(d)})" for d in days)
+all_ready = all(P.store_ready(region, d) for d in days)
+st.caption(f"Traces nécessaires (jours UTC) : {day_txt}. Chaque jour est téléchargé (~4 Go) et converti une seule "
+           f"fois pour toute la grande région ({region.replace('_', ' ')})"
+           + (" : tout est prêt, la lecture prendra quelques secondes." if all_ready else "."))
 
 # --------------------------------------------------------------------------- 3. execution
 def ensure_tracks():
     key = (round(t_lo), round(t_hi), tuple(box))
     if S.get("tracks_key") != key or not os.path.exists(S.get("tracks_csv", "")):
         bar = st.progress(0.0, "Préparation des traces…")
-        S.tracks_csv = step("Téléchargement et conversion des traces ADS-B", P.build_tracks, t_lo, t_hi, box,
+        S.tracks_csv = step("Téléchargement et conversion des traces ADS-B", P.build_tracks_fast, t_lo, t_hi, box,
                             progress=lambda f, txt: bar.progress(min(max(f, 0.0), 1.0), txt),
-                            extra_dirs=extra_dirs)
+                            extra_dirs=extra_dirs, workers=workers)
         S.tracks_key = key
 
 
@@ -220,14 +236,15 @@ def run_locate(pass_files):
     S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
                                  S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
                                  props_only=props_only, max_refine=max_refine, box=box,
-                                 same_aircraft=same_ac)
+                                 same_aircraft=same_ac, workers=workers)
     S.need_review = False
 
 
 go = st.button("▶ Lancer l'analyse complète", type="primary")
 if go or (auto_run and S.pop("just_uploaded", False) and not unknown):
     S.results = None
-    S.passes, S.det_png = step("Détection des passages d'avions dans l'audio", P.detect, S.audio, S.job, temp_c)
+    S.passes, S.det_png = step("Détection des passages d'avions dans l'audio", P.detect, S.audio, S.job, temp_c,
+                               workers)
     chosen = P.annotate_passes(S.passes, n_auto)
     S.sel_version = S.get("sel_version", 0) + 1
     ensure_tracks()                      # les traces sont pretes pour la localisation

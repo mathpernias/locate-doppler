@@ -53,6 +53,10 @@ Dans la section **2. Passages d'avions** :
 - Les traces d'un jour sont publiées par adsb.lol **le lendemain** : un enregistrement fait aujourd'hui
   ne peut être analysé que demain.
 - Connaître l'heure, même à ±30 min près, réduit beaucoup les fausses pistes.
+- **Rapide** : chaque jour d'archive est converti une seule fois pour toute la grande région (Amérique du
+  Nord, Europe ou monde), en parallèle sur les cœurs du processeur, dans un cache compact (Parquet, ~1 Go par
+  jour pour l'Amérique du Nord) rangé par heure. Une nouvelle zone ou une autre heure se lit ensuite en quelques
+  secondes. La détection et l'affinage utilisent aussi plusieurs cœurs (réglage « Cœurs utilisés »).
 - **Rien n'est téléchargé deux fois** : une archive déjà présente (cache `donnees_adsb/`, ou dossier indiqué
   dans « Dossier où tu as déjà des archives adsb.lol ») est réutilisée, même hors ligne. Un téléchargement
   interrompu reprend où il s'est arrêté. Les traces déjà converties sont réutilisées si elles couvrent la zone

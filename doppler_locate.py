@@ -480,6 +480,39 @@ def energy_search(Lc, f, t, c, tc0, f0c, beta_min=0.12, beta_max=0.5):
     return s, b, ta, tc, f0
 
 
+_ES = {}
+
+
+def _es_init(path, f, t, c):
+    _ES.update(Lc=np.load(path, mmap_mode="r"), f=f, t=t, c=c)
+
+
+def _es_job(job):
+    return energy_search(_ES["Lc"], _ES["f"], _ES["t"], _ES["c"], *job)
+
+
+def energy_searches(L, f, t, c, seeds, workers=1):
+    """energy_search pour chaque groupe de candidats, en parallele si workers > 1 (le spectrogramme
+    est partage via un fichier temporaire lu en memoire projetee, sans copie par processus)."""
+    Lc = np.clip(L, -3, 15).astype(np.float32)
+    jobs = [(float(d["t_rx"]), float(d["f0"])) for d in seeds]
+    if workers <= 1 or len(jobs) < 3:
+        return [energy_search(Lc, f, t, c, *j) for j in jobs]
+    import multiprocessing as mp
+    import shutil
+    import tempfile
+    from concurrent.futures import ProcessPoolExecutor
+    tmp = tempfile.mkdtemp(prefix="doppler_")
+    path = os.path.join(tmp, "spectre.npy")
+    np.save(path, Lc)
+    try:
+        with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=_es_init,
+                                 initargs=(path, f, t, c)) as ex:
+            return list(ex.map(_es_job, jobs))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def polish_pass(f, t, L, c, beta, tau, tc_rx, f0, dur, min_db=3.0, outlier_hz=1.0):
     """Ajustement final par moindres carres sur les points suivis pres de la partie centrale."""
     v = beta * c
@@ -517,11 +550,11 @@ def cmd_detect(a):
     Lw = L.copy()
     kept, seeds = [], []
     for det in sorted(dets, key=lambda d: -d["z"]):
-        if any(abs(det["t_rx"] - s0) < 40 for s0 in seeds):
-            continue
-        seeds.append(det["t_rx"])
-        Lc = np.clip(Lw, -3, 15).astype(np.float32)
-        score, b, ta, tc, f0 = energy_search(Lc, f, t, c, det["t_rx"], det["f0"])
+        if not any(abs(det["t_rx"] - s0["t_rx"]) < 40 for s0 in seeds):
+            seeds.append(det)
+    # la recherche (le plus long) est independante d'un groupe a l'autre : on la repartit sur les coeurs
+    searches = energy_searches(L, f, t, c, seeds, max(1, int(getattr(a, "workers", 1) or 1)))
+    for det, (score, b, ta, tc, f0) in zip(seeds, searches):
         out = polish_pass(f, t, Lw, c, b, ta, tc, f0, dur, a.min_db, a.outlier_hz)
         if out is None:
             continue
@@ -629,13 +662,40 @@ R22 R44 R66 B06 B06T B407 B412 B429 B430 B505 EC20 EC25 EC30 EC35 EC45 EC55 EC75
 A119 A139 A169 A189 S76 S92 H60 UH1 H500 MD52 MD60 B47G EN28 EN48 H269 S300 BK17""".split())
 
 
+def track_files(path):
+    """Fichiers de traces designes par --tracks : un CSV, un .parquet, un dossier de .parquet,
+    ou une liste (.lst, un chemin par ligne) preparee par l'application."""
+    if os.path.isdir(path):
+        return sorted(glob.glob(os.path.join(path, "**", "*.parquet"), recursive=True))
+    if path.endswith(".lst"):
+        return [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
+    return [path]
+
+
+def iter_track_chunks(path, t0=None, t1=None, bbox=None):
+    """Blocs de traces (DataFrame). Les Parquet ne sont lus que sur la fenetre et la zone demandees."""
+    for f in track_files(path):
+        if f.endswith(".parquet"):
+            import pyarrow.parquet as pq
+            flt = []
+            if t0 is not None:
+                flt += [("time", ">=", float(t0)), ("time", "<=", float(t1))]
+            if bbox:
+                flt += [("lat", ">=", float(min(bbox[0], bbox[2]))), ("lat", "<=", float(max(bbox[0], bbox[2]))),
+                        ("lon", ">=", float(min(bbox[1], bbox[3]))), ("lon", "<=", float(max(bbox[1], bbox[3])))]
+            df = pq.read_table(f, filters=flt or None).to_pandas()
+            if len(df):
+                yield df
+        else:
+            yield from pd.read_csv(f, chunksize=2_000_000, low_memory=False)
+
+
 def load_tracks(path, t0=None, t1=None, bbox=None, types=None, geoid_n=0.0, gs_range=None, max_alt=None):
     """Lecture par blocs (fichiers de plusieurs Go) avec filtres appliques au vol :
     fenetre temporelle, zone, types, et si fournis vitesse sol (m/s) et altitude max (m)."""
-    cols = set(pd.read_csv(path, nrows=0).columns)
     parts, meta, index = [], {}, {}
-    for df in pd.read_csv(path, chunksize=2_000_000, low_memory=False):
-        out = _norm_chunk(df, cols, path)
+    for df in iter_track_chunks(path, t0, t1, bbox):
+        out = _norm_chunk(df, set(df.columns), path)
         if t0 is not None:
             out = out[(out.t >= t0) & (out.t <= t1)]
         if bbox:
@@ -846,7 +906,34 @@ def refine(cand, events, tracks, t_start, a):
                 ground=float(ground))
 
 
-def silence_check(res, events, tracks, t_start, a):
+class NearIndex:
+    """Positions de tous les avions echantillonnees toutes les 60 s, triees par temps : permet de
+    trouver en une operation vectorisee les avions passes pres d'un lieu pendant une periode."""
+
+    def __init__(self, tracks, step=60.0):
+        ts, la, lo, ks = [], [], [], []
+        for k, tr in enumerate(tracks):
+            tq = np.append(np.arange(tr.t[0], tr.t[-1], step), tr.t[-1])
+            ts.append(tq)
+            la.append(np.interp(tq, tr.t, tr.lat))
+            lo.append(np.interp(tq, tr.t, tr.lon))
+            ks.append(np.full(len(tq), k, dtype=np.int32))
+        ts = np.concatenate(ts) if ts else np.zeros(0)
+        order = np.argsort(ts)
+        self.t, self.step = ts[order], step
+        self.lat = np.concatenate(la)[order] if la else ts
+        self.lon = np.concatenate(lo)[order] if lo else ts
+        self.k = np.concatenate(ks)[order] if ks else ts.astype(np.int32)
+
+    def near(self, t0, t1, lat, lon, radius_m):
+        i0, i1 = np.searchsorted(self.t, [t0 - self.step, t1 + self.step])
+        dlat = (radius_m + 300.0 * self.step) / 111200.0     # un avion parcourt jusqu'a ~300 m/s
+        dlon = dlat / max(0.2, math.cos(math.radians(lat)))
+        m = (np.abs(self.lat[i0:i1] - lat) < dlat) & (np.abs(self.lon[i0:i1] - lon) < dlon)
+        return np.unique(self.k[i0:i1][m])
+
+
+def silence_check(res, events, tracks, t_start, a, near=None):
     """Avions plus proches que les passages detectes mais absents de l'audio."""
     dur = max(ev["duration_s"] for ev in events)
     dmin_ev = min(ev["d_slant_m"] for ev in events)
@@ -854,7 +941,9 @@ def silence_check(res, events, tracks, t_start, a):
     tq = np.arange(t0, t0 + dur, 5.0)
     used = {tracks[k].icao for k in res["tracks"]}
     loud = []
-    for tr in tracks:
+    subset = tracks if near is None else [tracks[k] for k in
+                                          near.near(t0, t0 + dur, res["lat"], res["lon"], dmin_ev * a.silence_factor)]
+    for tr in subset:
         if tr.icao in used:
             continue
         m = tr.valid(tq)
@@ -970,10 +1059,14 @@ def broadband_check(results, a, t_start, dur, c):
     t_env, env = broadband_envelope(a.audio)
     boxes = [(r["lat"] - 0.06, r["lat"] + 0.06, r["lon"] - 0.08, r["lon"] + 0.08,
               t_start + r["offset"] - 120, t_start + r["offset"] + dur + 120) for r in results]
-    cols = set(pd.read_csv(a.tracks, nrows=0).columns)
     parts = []
-    for df in pd.read_csv(a.tracks, chunksize=2_000_000, low_memory=False):
-        out = _norm_chunk(df, cols, a.tracks)
+    lat_lo = min(b[0] for b in boxes)
+    lat_hi = max(b[1] for b in boxes)
+    lon_lo = min(b[2] for b in boxes)
+    lon_hi = max(b[3] for b in boxes)
+    for df in iter_track_chunks(a.tracks, min(b[4] for b in boxes), max(b[5] for b in boxes),
+                                (lat_lo, lon_lo, lat_hi, lon_hi)):
+        out = _norm_chunk(df, set(df.columns), a.tracks)
         m = np.zeros(len(out), bool)
         for la1, la2, lo1, lo2, t1, t2 in boxes:
             m |= (out.lat.between(la1, la2) & out.lon.between(lo1, lo2) & out.t.between(t1, t2)).to_numpy()
@@ -1046,7 +1139,27 @@ def prescore(cands, events, tracks, t_start, half=1200, step=600, dts=(-4.0, 0.0
     return out
 
 
+_RW = {}
+
+
+def _refine_init(events, t_start, a):
+    _RW.update(events=events, t_start=t_start, a=a)
+
+
+def _refine_job(job):
+    cnd, trs = job
+    return refine(cnd, _RW["events"], trs, _RW["t_start"], _RW["a"])
+
+
 def cmd_locate(a):
+    import time as _time
+    _clock = [_time.time()]
+    timings = []
+
+    def lap(label):
+        now = _time.time()
+        timings.append((label, now - _clock[0]))
+        _clock[0] = now
     events = [json.load(open(p)) for p in a.passes]
     c = speed_of_sound(a.temp_c)
     for ev in events:
@@ -1064,6 +1177,7 @@ def cmd_locate(a):
     tracks = load_tracks(a.tracks, t_start - a.start_uncert - 900,
                          t_start + a.start_uncert + dur + 900, bbox, types, a.geoid_n,
                          gs_range=None if a.no_prefilter else gs_range, max_alt=None if a.no_prefilter else max_alt)
+    lap("lecture des traces")
     print(f"{len(tracks)} avions dans la fenetre temporelle")
     if not tracks:
         sys.exit("aucune trace : verifie --start, --bbox et le fichier de traces")
@@ -1102,6 +1216,7 @@ def cmd_locate(a):
         raw = [r for r in raw if len(set(r["tracks"])) == len(r["tracks"])]
         if n0 - len(raw):
             print(f"{n0 - len(raw)} hypotheses ecartees : le meme avion pour deux passages")
+    lap("hypotheses")
     print(f"{len(raw)} hypotheses brutes (avion(s) + decalage temporel)")
     if not raw:
         sys.exit("aucune hypothese : elargis --speed-tol, --dist-tol, --match-radius ou --start-uncert")
@@ -1124,13 +1239,28 @@ def cmd_locate(a):
         print(f"altitude du sol des hypotheses : {elev.min():.0f} a {elev.max():.0f} m")
     print(f"affinage de {len(cands)} hypotheses sur la forme complete des courbes...")
 
+    lap("pre-classement")
     results = []
-    for n, cnd in enumerate(cands):
-        res = refine(cnd, events, tracks, t_start, a)
-        if np.isfinite(res["score_hz"]):
-            results.append(res)
-        if (n + 1) % 25 == 0:
-            print(f"  {n+1}/{len(cands)}")
+    workers = max(1, int(getattr(a, "workers", 1) or 1))
+    if workers > 1 and len(cands) > 2 * workers:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        jobs = [(cnd, {k: tracks[k] for k in cnd["tracks"]}) for cnd in cands]
+        with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=_refine_init,
+                                 initargs=(events, t_start, a)) as ex:
+            for n, res in enumerate(ex.map(_refine_job, jobs, chunksize=4)):
+                if np.isfinite(res["score_hz"]):
+                    results.append(res)
+                if (n + 1) % 25 == 0:
+                    print(f"  {n+1}/{len(cands)}")
+    else:
+        for n, cnd in enumerate(cands):
+            res = refine(cnd, events, tracks, t_start, a)
+            if np.isfinite(res["score_hz"]):
+                results.append(res)
+            if (n + 1) % 25 == 0:
+                print(f"  {n+1}/{len(cands)}")
+    lap(f"affinage ({workers} processus)")
     if elev is not None and results:
         # la position affinee peut avoir bouge de quelques km : on reverifie l'altitude
         results.sort(key=lambda r: r["score_hz"])
@@ -1143,8 +1273,10 @@ def cmd_locate(a):
                                      ground=float(e2[i])), events, tracks, t_start, a)
                     if np.isfinite(r2["score_hz"]):
                         results[i] = r2
+    lap("altitude du sol")
+    near = NearIndex(tracks)
     for res in results:
-        res["unheard"] = silence_check(res, events, tracks, t_start, a)
+        res["unheard"] = silence_check(res, events, tracks, t_start, a, near)
         res["rank_score"] = res["score_hz"] + a.silence_penalty * len(res["unheard"])
         res["bb_z"], res["bb_n"] = 0.0, 0
     results.sort(key=lambda r: r["rank_score"])
@@ -1161,7 +1293,9 @@ def cmd_locate(a):
         print(f"controle du bruit large bande (avions proches vs bouffees de bruit) sur {len(top)} zones...")
         for r in top:   # les avions de l'hypothese sont deja expliques par les raies : on les exclut
             r["icaos"] = [tracks[k].icao for k in r["tracks"]]
+        lap("regle du silence")
         broadband_check(top, a, t_start, dur, events[0]["c_ms"])
+        lap("bruit des jets")
         for r in top:
             r["rank_score"] -= a.bb_weight * max(r["bb_z"], 0.0)
         results.sort(key=lambda r: r["rank_score"])
@@ -1176,6 +1310,7 @@ def cmd_locate(a):
                                            for k in r["tracks"]),
                          unheard_closer=";".join(r["unheard"])))
     pd.DataFrame(rows).to_csv(a.output, index=False)
+    print("temps : " + ", ".join(f"{k} {v:.0f} s" for k, v in timings))
     print(f"\nTop {min(a.top, len(rows))} (residu RMS en Hz, plus bas = mieux) -> {a.output}")
     for r in rows[: a.top]:
         print(f"  {r['rank_score']:6.3f}  {r['lat']:.5f},{r['lon']:.5f}  sol={r['ground_elev_m']:.0f} m  debut={r['start_utc']}  "
@@ -1377,6 +1512,7 @@ def add_locate_args(q, tracks_required=True):
     q.add_argument("--offset-step", type=float, default=2, help="pas d'echantillonnage des traces (s)")
     q.add_argument("--time-tol", type=float, default=5, help="accord sur l'heure de debut entre passages (s)")
     q.add_argument("--no-prefilter", action="store_true", help="charge toutes les traces (vitesse/altitude)")
+    q.add_argument("--workers", type=int, default=1, help="processus en parallele pour l'affinage")
     q.add_argument("--allow-same-aircraft", action="store_true",
                    help="autorise un meme avion pour deux passages (avion qui tourne en rond)")
     q.add_argument("--bbox", help="lat1,lon1,lat2,lon2 pour limiter la zone")
@@ -1477,6 +1613,7 @@ def build_parser():
     q = sp.add_parser("detect", help="detection automatique des passages")
     audio_opts(q)
     add_detect_args(q)
+    q.add_argument("--workers", type=int, default=1, help="processus en parallele")
     q.add_argument("--temp-c", type=float, default=15)
     q.set_defaults(fn=cmd_detect)
 

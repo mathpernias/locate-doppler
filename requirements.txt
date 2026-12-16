@@ -7,3 +7,5 @@ imageio-ffmpeg
 tzdata
 certifi
 truststore
+pyarrow
+orjson
