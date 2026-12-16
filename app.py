@@ -38,21 +38,19 @@ class LogBox:
         pass
 
 
-def step(label, fn, *args, **kw):
-    """Execute une etape avec journal en direct ; arrete proprement en cas d'erreur."""
+def step(label, fn, *args, fatal=True, **kw):
+    """Execute une etape avec journal en direct ; en cas d'erreur, arrete la page (fatal) ou renvoie None."""
     with st.status(label, expanded=True) as box:
         ph = st.empty()
         try:
             with contextlib.redirect_stdout(LogBox(ph)):
                 out = fn(*args, **kw)
-        except SystemExit as e:
-            box.update(label=f"{label} — échec", state="error")
-            st.error(str(e))
-            st.stop()
-        except Exception as e:  # noqa: BLE001
-            box.update(label=f"{label} — erreur", state="error")
-            st.error(f"{type(e).__name__} : {e}")
-            st.stop()
+        except (SystemExit, Exception) as e:  # noqa: BLE001
+            box.update(label=f"{label} — " + ("échec" if isinstance(e, SystemExit) else "erreur"), state="error")
+            st.error(str(e) if isinstance(e, (SystemExit, RuntimeError)) else f"{type(e).__name__} : {e}")
+            if fatal:
+                st.stop()
+            return None
         box.update(label=f"{label} ✓", state="complete", expanded=False)
         return out
 
@@ -87,6 +85,11 @@ def km(lat1, lon1, lat2, lon2):
 
 # --------------------------------------------------------------------------- barre laterale
 with st.sidebar:
+    cfg_path = os.path.join(P.ROOT, "reglages.json")
+    try:
+        cfg = json.load(open(cfg_path))
+    except (OSError, ValueError):
+        cfg = {}
     st.header("Réglages")
     region_name = st.selectbox("Zone de recherche", list(P.REGIONS) + ["Personnalisée"], index=0)
     if region_name == "Personnalisée":
@@ -108,7 +111,12 @@ with st.sidebar:
     max_refine = st.select_slider("Hypothèses affinées", [150, 300, 600, 1000], 600,
                                   help="Plus = plus sûr mais plus lent.")
     n_auto = st.select_slider("Passages proposés automatiquement", [2, 3], 2)
-    auto_run = st.checkbox("Lancer l'analyse au dépôt du fichier", True)
+    auto_run = st.checkbox("Lancer l'analyse au dépôt du fichier", cfg.get("auto_run", False),
+                           help="Décoché : le fichier s'ouvre seulement (spectrogramme, écoute) ; l'analyse se lance "
+                                "avec le bouton « Lancer l'analyse complète ».")
+    if auto_run != cfg.get("auto_run", False):
+        cfg["auto_run"] = auto_run
+        json.dump(cfg, open(cfg_path, "w"))
     workers = st.slider("Cœurs utilisés", 1, os.cpu_count() or 2, P.default_workers(),
                         help="Pour la conversion des traces, la détection et l'affinage.")
     no_review = st.checkbox("Localiser sans me faire vérifier les passages", False,
@@ -117,11 +125,6 @@ with st.sidebar:
     same_ac = st.checkbox("Autoriser le même avion pour deux passages", False,
                           help="Seulement si un avion tourne en rond au-dessus du lieu.")
     st.divider()
-    cfg_path = os.path.join(P.ROOT, "reglages.json")
-    try:
-        cfg = json.load(open(cfg_path))
-    except (OSError, ValueError):
-        cfg = {}
     arch_dir = st.text_input("Dossier où tu as déjà des archives adsb.lol (optionnel)",
                              cfg.get("archives_dir", ""), placeholder=(r"ex. C:\Users\moi\Downloads" if os.name == "nt" else "ex. ~/Downloads"),
                              help="Fichiers v2026.09.08-planes-readsb-prod-0.tar.aa / .ab… déjà téléchargés à la "
@@ -289,23 +292,41 @@ if old_days and not ext_tracks:
                f"{', '.join(f'{d:%d/%m/%Y}' for d in old_days)}. {P.NO_ARCHIVE_HELP}")
 if ext_tracks:
     st.caption(f"Traces : fichier externe `{os.path.basename(ext_tracks)}` (adsb.lol n'est pas utilisé).")
+today_utc = dt.datetime.now(dt.timezone.utc).date()
+not_yet = [d for d in days if d >= today_utc and not P.store_ready(region, d) and not ext_tracks]
+if not_yet:
+    st.info(f"Les traces du {', '.join(f'{d:%d/%m/%Y}' for d in not_yet)} (UTC) ne seront publiées par adsb.lol que "
+            "demain : tu peux déjà regarder le spectrogramme et repérer les passages, la localisation se fera demain.")
 all_ready = all(P.store_ready(region, d) for d in days)
 st.caption(f"Traces nécessaires (jours UTC) : {day_txt}. Chaque jour est téléchargé (~4 Go) et converti une seule "
            f"fois pour toute la grande région ({region.replace('_', ' ')})"
            + (" : tout est prêt, la lecture prendra quelques secondes." if all_ready else "."))
 
 # --------------------------------------------------------------------------- 3. execution
-def ensure_tracks():
+def ensure_tracks(fatal=True):
+    """Prepare les traces ; renvoie False si elles ne sont pas disponibles."""
     if ext_tracks:
         S.tracks_csv = ext_tracks
-        return
+        return True
+    if not_yet:
+        msg = (f"Les traces du {', '.join(f'{d:%d/%m/%Y}' for d in not_yet)} (UTC) ne sont pas encore publiées "
+               "(adsb.lol les met en ligne le lendemain). Tu peux déjà regarder le spectrogramme et choisir les "
+               "passages ; reviens demain pour localiser.")
+        if fatal:                       # sinon le message en haut de page suffit
+            st.error(msg)
+            st.stop()
+        return False
     key = (round(t_lo), round(t_hi), tuple(box))
     if S.get("tracks_key") != key or not os.path.exists(S.get("tracks_csv", "")):
         bar = st.progress(0.0, "Préparation des traces…")
-        S.tracks_csv = step("Téléchargement et conversion des traces ADS-B", P.build_tracks_fast, t_lo, t_hi, box,
-                            progress=lambda f, txt: bar.progress(min(max(f, 0.0), 1.0), txt),
-                            extra_dirs=extra_dirs, workers=workers)
-        S.tracks_key = key
+        out = step("Téléchargement et conversion des traces ADS-B", P.build_tracks_fast, t_lo, t_hi, box,
+                   progress=lambda f, txt: bar.progress(min(max(f, 0.0), 1.0), txt),
+                   extra_dirs=extra_dirs, workers=workers, fatal=fatal)
+        bar.empty()
+        if out is None:
+            return False
+        S.tracks_csv, S.tracks_key = out, key
+    return True
 
 
 def run_locate(pass_files):
@@ -328,8 +349,8 @@ if go or (auto_run and S.pop("just_uploaded", False) and not unknown):
                                workers)
     chosen = P.annotate_passes(S.passes, n_auto)
     S.sel_version = S.get("sel_version", 0) + 1
-    ensure_tracks()                      # les traces sont pretes pour la localisation
-    if no_review and len(chosen) >= 2:
+    have_tracks = ensure_tracks(fatal=False)   # prepare les traces, sans masquer les passages en cas d'echec
+    if no_review and len(chosen) >= 2 and have_tracks:
         run_locate([r["fichier"] for r in chosen])
     else:
         S.need_review = True
