@@ -13,7 +13,8 @@ Dépose un enregistrement audio : l'application retrouve où il a été fait en 
 
 ## Utilisation
 
-1. Double-clique sur **`Lancer.bat`** (Mac/Linux : `./lancer.sh`).
+1. Double-clique sur **`Lancer.bat`** (Windows) ou **`Lancer.command`** (Mac ; la première fois, clic droit
+   puis **Ouvrir** pour passer l'avertissement de macOS). Linux : `./lancer.sh`.
    La première fois, l'installation des composants prend quelques minutes.
 2. L'application s'ouvre dans ton navigateur (http://localhost:8501).
 3. Dans la barre de gauche, choisis la **zone de recherche** et le **fuseau horaire**.

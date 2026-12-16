@@ -120,12 +120,13 @@ with st.sidebar:
     except (OSError, ValueError):
         cfg = {}
     arch_dir = st.text_input("Dossier où tu as déjà des archives adsb.lol (optionnel)",
-                             cfg.get("archives_dir", ""), placeholder=r"ex. C:\Users\moi\Downloads",
+                             cfg.get("archives_dir", ""), placeholder=(r"ex. C:\Users\moi\Downloads" if os.name == "nt" else "ex. ~/Downloads"),
                              help="Fichiers v2026.09.08-planes-readsb-prod-0.tar.aa / .ab… déjà téléchargés à la "
                                   "main : ils sont utilisés tels quels, sans retéléchargement.").strip().strip('"')
     if arch_dir != cfg.get("archives_dir", ""):
         cfg["archives_dir"] = arch_dir
         json.dump(cfg, open(cfg_path, "w"))
+    arch_dir = os.path.expanduser(arch_dir)
     if arch_dir and not os.path.isdir(arch_dir):
         st.caption(":orange[Dossier introuvable]")
     extra_dirs = (arch_dir,) if arch_dir and os.path.isdir(arch_dir) else ()
