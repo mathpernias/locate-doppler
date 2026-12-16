@@ -1182,6 +1182,7 @@ def cmd_locate(a):
               f"{r['aircraft']}" + (f"  [bruit large bande z={r['broadband_z']:+.1f}, {r['near_aircraft']} avions]" if r['near_aircraft'] else "") + (f"  [!non entendus: {r['unheard_closer']}]" if r["unheard_closer"] else ""))
     if results:
         plot_best(results[0], events, tracks, t_start, a)
+        export_paths(results[0], events, tracks, t_start, a.output.rsplit(".", 1)[0] + "_traces.json")
         try:
             import folium
             m = folium.Map(location=[results[0]["lat"], results[0]["lon"]], zoom_start=12)
@@ -1190,6 +1191,26 @@ def cmd_locate(a):
             m.save(a.output.rsplit(".", 1)[0] + "_map.html")
         except ImportError:
             pass
+
+
+def export_paths(res, events, tracks, t_start, out_json, half=240.0):
+    """Trajectoires ADS-B des avions retenus autour de leur passage (+-4 min), pour la carte finale."""
+    t0 = t_start + res["offset"]
+    avions = []
+    for n, (ev, k) in enumerate(zip(events, res["tracks"]), 1):
+        tr = tracks[k]
+        tce = t0 + ev["t_cpa_emit_s"]
+        tq = np.arange(max(tr.t[0], tce - half), min(tr.t[-1], tce + half) + 0.1, 5.0)
+        ok = tr.valid(tq)
+        lat, lon, alt, gs, trk = tr.state(tq)
+        la_c, lo_c, al_c, gs_c, tk_c = tr.state(np.array([tce]))
+        avions.append(dict(passage=n, icao=tr.icao, indicatif=tr.callsign, type=tr.type,
+                           chemin=[[float(o), float(a_)] for o, a_, v in zip(lon, lat, ok) if v],
+                           cpa=[float(lo_c[0]), float(la_c[0])], altitude_cpa_m=float(al_c[0] - res["ground"]),
+                           vitesse_kt=float(gs_c[0] / KT), cap_deg=float(tk_c[0]),
+                           heure_cpa_utc=pd.Timestamp(tce, unit="s", tz="UTC").isoformat()))
+    json.dump(dict(lieu=[res["lon"], res["lat"]], debut_utc=pd.Timestamp(t0, unit="s", tz="UTC").isoformat(),
+                   avions=avions), open(out_json, "w"), indent=1)
 
 
 def plot_best(res, events, tracks, t_start, a):

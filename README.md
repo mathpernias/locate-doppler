@@ -26,7 +26,12 @@ Dépose un enregistrement audio : l'application retrouve où il a été fait en 
 6. **Elle s'arrête pour que tu vérifies les passages** : elle propose les plus crédibles (vitesse d'avion,
    distance d'au moins 300 m, vraie courbe en S) et marque les autres avec la raison du doute. Contrôle-les
    avec le zoom, ajoute les vraies courbes à la main si besoin, puis clique sur **📍 Localiser**.
-7. Résultat : coordonnées, heure de début, niveau de confiance, carte et lien Google Maps.
+7. Résultat : coordonnées, heure de début, niveau de confiance, lien Google Maps, et une **carte des
+   trajectoires ADS-B** des avions utilisés (position au plus près, ligne de visée, vitesse, altitude).
+
+Dans la section des passages, **🔊 Écouter un passage** fait entendre l'extrait original et une version où
+seule la raie de l'avion (et ses harmoniques) est gardée en suivant la courbe Doppler, puis amplifiée.
+La fenêtre de zoom s'écoute aussi (5 min maximum).
    Un même avion n'est jamais utilisé pour deux passages (sauf option dans la barre de gauche).
 
 ## Si la détection automatique se trompe

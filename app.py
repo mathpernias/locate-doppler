@@ -12,6 +12,7 @@ import shutil
 import sys
 
 import pandas as pd
+import pydeck as pdk
 import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -296,6 +297,31 @@ if S.passes:
         r["utiliser"] = k in chosen
     st.caption("La détection automatique peut se tromper (bourdonnements de machines, voitures) : "
                "retire les passages douteux et ajoute les bons à la main avec le zoom ci-dessous.")
+@st.cache_data(max_entries=40, show_spinner="Préparation de l'extrait…")
+def clip_bytes(path, mtime, t0, t1, passe_json=None):
+    return P.clip_wav(path, t0, t1, json.loads(passe_json) if passe_json else None)
+
+
+if S.passes:
+    with st.expander("🔊 Écouter un passage", expanded=False):
+        lab_all = {P.pass_label(pname(r)): r for r in S.passes}
+        default = next((i for i, k in enumerate(lab_all) if lab_all[k].get("utiliser")), 0)
+        k = st.selectbox("Passage", list(lab_all), index=default, key="listen_pass")
+        r = lab_all[k]
+        w0, w1 = P.pass_window(r, float(info["duration"] or r["duration_s"]))
+        keys = ("f0_hz", "v_ms", "d_slant_m", "t_cpa_emit_s", "c_ms")
+        pj_one = json.dumps({x: r[x] for x in keys})
+        st.caption(f"Extrait {P._mmss(w0)} → {P._mmss(w1)} · {r['v_kt']:.0f} kt, distance min "
+                   f"{r['d_slant_m'] / 1000:.1f} km · passage au plus près à {P._mmss(r['t_cpa_rx_s'])}")
+        c1, c2 = st.columns(2)
+        c1.markdown("**Son original**")
+        c1.audio(clip_bytes(S.audio, os.path.getmtime(S.audio), w0, w1), format="audio/wav")
+        c2.markdown("**Raie de l'avion isolée et amplifiée**")
+        c2.audio(clip_bytes(S.audio, os.path.getmtime(S.audio), w0, w1, pj_one), format="audio/wav")
+        st.caption("La version isolée ne garde que la raie qui suit la courbe Doppler ajustée (et ses harmoniques) : "
+                   "on doit entendre un bourdonnement qui baisse lentement de hauteur. Écoute au casque : les "
+                   "graves passent mal sur les haut-parleurs d'ordinateur ou de téléphone.")
+
 if S.get("need_review"):
     st.info("**Étape suivante : vérifie les passages avant de localiser.** Les passages proposés sont ceux qui "
             "ressemblent le plus à des avions, mais la détection automatique peut se tromper. Contrôle-les avec le "
@@ -330,6 +356,11 @@ st.slider("Fréquences (Hz)", 20, 1000, step=5, key="zoom_f")
 zt, zf = S.zoom_t, S.zoom_f
 if zt[1] - zt[0] >= 10 and zf[1] - zf[0] >= 10:
     st.image(zoom_png(S.audio, mtime, zt[0], zt[1], zf[0], zf[1], pj), use_container_width=True)
+if zt[1] - zt[0] >= 1:
+    if zt[1] - zt[0] <= 300:
+        st.audio(clip_bytes(S.audio, mtime, float(zt[0]), float(zt[1])), format="audio/wav")
+    else:
+        st.caption("🔊 Resserre la fenêtre à 5 min ou moins pour l'écouter.")
 add = st.button("➕ Ajouter la courbe de cette fenêtre comme passage",
                 disabled=zt[1] - zt[0] < 30 or zf[1] - zf[0] < 10,
                 help="Encadre une seule courbe en S (la plus basse s'il y a des harmoniques), de son début "
@@ -390,12 +421,51 @@ st.markdown(f"[Ouvrir dans Google Maps](https://www.google.com/maps/search/?api=
                if best.get("near_aircraft", 0) else ""))
 
 top = res.head(10).copy()
+
 near = res[[km(best.lat, best.lon, la, lo) < 15 for la, lo in zip(res.lat, res.lon)]].head(30)
-pts = pd.DataFrame({"latitude": near.lat, "longitude": near.lon,
-                    "couleur": ["#d62728"] + ["#1f77b4"] * (len(near) - 1),
-                    "taille": [60.0] + [25.0] * (len(near) - 1)})
-st.map(pts, latitude="latitude", longitude="longitude", color="couleur", size="taille", zoom=12)
-st.caption("Rouge : position la plus probable. Bleu : autres positions proches compatibles.")
+layers = []
+cols = [[0, 190, 255], [255, 140, 0], [170, 80, 255], [40, 200, 90]]
+tj = os.path.join(S.job, "candidats_traces.json")
+avions = json.load(open(tj))["avions"] if os.path.exists(tj) else []
+lieu = [float(best.lon), float(best.lat)]
+if avions:
+    paths, pts, lines = [], [], []
+    for i, av in enumerate(avions):
+        col = cols[i % len(cols)]
+        nom = f"{av['indicatif'] or av['icao']} ({av['type'] or '?'})"
+        info_av = (f"passage {av['passage']} · {av['vitesse_kt']:.0f} kt · {av['altitude_cpa_m']:.0f} m sol · "
+                   f"au plus près à {pd.Timestamp(av['heure_cpa_utc']).tz_convert(tz):%H:%M:%S}")
+        paths.append(dict(chemin=av["chemin"], couleur=col, nom=nom, info=info_av))
+        pts.append(dict(pos=av["cpa"], couleur=col, nom=nom, info=info_av))
+        lines.append(dict(a=av["cpa"], b=lieu, couleur=col, nom=nom, info=info_av))
+    layers += [
+        pdk.Layer("PathLayer", paths, get_path="chemin", get_color="couleur", width_min_pixels=3, pickable=True),
+        pdk.Layer("LineLayer", lines, get_source_position="a", get_target_position="b", get_color="couleur",
+                  get_width=2, pickable=True),
+        pdk.Layer("ScatterplotLayer", pts, get_position="pos", get_fill_color="couleur", get_radius=300,
+                  radius_min_pixels=5, pickable=True),
+        pdk.Layer("TextLayer", pts, get_position="pos", get_text="nom", get_color=[30, 30, 30], get_size=14,
+                  get_pixel_offset=[0, -18]),
+    ]
+cand = [dict(pos=[float(lo), float(la)], nom="position compatible", info="") for la, lo in zip(near.lat, near.lon)]
+layers += [
+    pdk.Layer("ScatterplotLayer", cand, get_position="pos", get_fill_color=[31, 119, 180, 120], get_radius=60,
+              radius_min_pixels=3, pickable=True),
+    pdk.Layer("ScatterplotLayer", [dict(pos=lieu, nom="Lieu le plus probable",
+                                        info=f"{best.lat:.5f}, {best.lon:.5f}")],
+              get_position="pos", get_fill_color=[214, 39, 40], get_radius=120, radius_min_pixels=7, pickable=True),
+]
+st.pydeck_chart(pdk.Deck(layers=layers, map_provider="carto", map_style="light",
+                         initial_view_state=pdk.ViewState(latitude=best.lat, longitude=best.lon, zoom=10),
+                         tooltip={"text": "{nom}\n{info}"}), use_container_width=True)
+st.caption("Rouge : lieu le plus probable · petits points bleus : autres positions compatibles · lignes de couleur : "
+           "trajectoires ADS-B des avions utilisés (±4 min autour de leur passage), gros point = avion au plus près, "
+           "trait droit = ligne de visée au plus près. Survole un élément pour le détail.")
+for av in avions:
+    st.markdown(f"- **Passage {av['passage']}** : {av['indicatif'] or av['icao']} ({av['type'] or 'type inconnu'}), "
+                f"{av['vitesse_kt']:.0f} kt, {av['altitude_cpa_m']:.0f} m au-dessus du sol, cap {av['cap_deg']:.0f}°, "
+                f"au plus près à {pd.Timestamp(av['heure_cpa_utc']).tz_convert(tz):%H:%M:%S} ; distance au sol "
+                f"{km(best.lat, best.lon, av['cpa'][1], av['cpa'][0]):.1f} km")
 if S.get("best_png") and os.path.exists(S.best_png):
     st.image(S.best_png, caption="Courbes de l'audio (points) et courbes prédites par les traces ADS-B (rouge) "
              "à la meilleure position.", use_container_width=True)

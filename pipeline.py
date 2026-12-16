@@ -388,6 +388,10 @@ def annotate_passes(passes, n_auto=2, min_gap=120):
 
 def detect(audio, job_dir, temp_c=15):
     outdir = os.path.join(job_dir, "passages")
+    if os.path.isdir(outdir):   # efface les passages automatiques d'une analyse precedente (garde les manuels)
+        for f in os.listdir(outdir):
+            if f.startswith("pass_") and f.endswith((".json", ".png")):
+                os.remove(os.path.join(outdir, f))
     run_cli(["detect", audio, "--outdir", outdir, "--temp-c", temp_c])
     passes = []
     for f in sorted(os.listdir(outdir)):
@@ -469,6 +473,53 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
     run_cli(args)
     res = pd.read_csv(out) if os.path.exists(out) else pd.DataFrame()
     return res, out.replace(".csv", "_best.png")
+
+
+# --------------------------------------------------------------------------- ecoute
+def read_clip(audio, t0, t1, sr=16000):
+    """Extrait [t0, t1] de l'audio (mono, sr Hz) sans charger tout le fichier."""
+    raw = subprocess.run([D.ffmpeg_exe(), "-v", "error", "-ss", f"{max(0.0, t0):.3f}", "-t", f"{max(0.1, t1 - t0):.3f}",
+                          "-i", audio, "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype=np.float32).astype(np.float64), sr
+
+
+def clip_wav(audio, t0, t1, passe=None, harmonics=(1, 2, 3), width=0.03):
+    """WAV (octets) d'un extrait. Avec `passe`, ne garde que la raie de l'avion et ses harmoniques en
+    suivant la courbe Doppler ajustee (masque temps-frequence), puis amplifie : on entend l'avion."""
+    from scipy import signal
+    from scipy.io import wavfile
+    x, sr = read_clip(audio, t0, t1)
+    if len(x) == 0:
+        return b""
+    if passe is not None:
+        nper, hop = 4096, 512
+        f, tt, Z = signal.stft(x, sr, nperseg=nper, noverlap=nper - hop)
+        fm = D.doppler_model(tt + t0, passe["f0_hz"], passe["v_ms"], passe["d_slant_m"],
+                             passe["t_cpa_emit_s"], passe["c_ms"])
+        mask = np.zeros(Z.shape, dtype=bool)
+        for h in harmonics:
+            mask |= np.abs(f[:, None] - h * fm[None, :]) <= width * h * fm[None, :] + 2.0
+        _, y = signal.istft(Z * mask, sr, nperseg=nper, noverlap=nper - hop)
+        x = y[:len(x)]
+    x = x - np.mean(x)
+    fade = min(len(x) // 2, int(0.05 * sr))
+    if fade:
+        ramp = np.linspace(0, 1, fade)
+        x[:fade] *= ramp
+        x[-fade:] *= ramp[::-1]
+    peak = np.max(np.abs(x)) or 1.0
+    buf = io.BytesIO()
+    wavfile.write(buf, sr, (x / peak * 0.9 * 32767).astype(np.int16))
+    return buf.getvalue()
+
+
+def pass_window(r, dur, margin=15.0, max_len=240.0):
+    t0, t1 = float(min(r["t"])) - margin, float(max(r["t"])) + margin
+    if t1 - t0 > max_len:
+        mid = r["t_cpa_rx_s"]
+        t0, t1 = mid - max_len / 2, mid + max_len / 2
+    return max(0.0, t0), min(dur, t1)
 
 
 # --------------------------------------------------------------------------- figures lisibles
