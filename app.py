@@ -361,8 +361,9 @@ if zt[1] - zt[0] >= 1:
         st.audio(clip_bytes(S.audio, mtime, float(zt[0]), float(zt[1])), format="audio/wav")
     else:
         st.caption("🔊 Resserre la fenêtre à 5 min ou moins pour l'écouter.")
-add = st.button("➕ Ajouter la courbe de cette fenêtre comme passage",
-                disabled=zt[1] - zt[0] < 30 or zf[1] - zf[0] < 10,
+add_block = ("élargis la fenêtre de temps à au moins 15 s" if zt[1] - zt[0] < 15 else
+             "élargis la plage de fréquences à au moins 10 Hz" if zf[1] - zf[0] < 10 else "")
+add = st.button("➕ Ajouter la courbe de cette fenêtre comme passage", disabled=bool(add_block),
                 help="Encadre une seule courbe en S (la plus basse s'il y a des harmoniques), de son début "
                      "à sa fin, sans trop de bourdonnements plats dans la fenêtre.")
 if add:
@@ -383,8 +384,14 @@ if S.get("manual_png") and os.path.exists(S.manual_png):
     st.image(S.manual_png, caption="Dernier passage ajouté à la main : la courbe blanche doit suivre les points.",
              width=700)
 
-if S.passes and st.button("📍 Localiser avec les passages choisis", type="primary"):
+if add_block:
+    st.caption(f"Pour ajouter un passage : {add_block}.")
+n_sel = sum(1 for r in S.passes if r.get("utiliser"))
+if st.button("📍 Localiser avec les passages choisis", type="primary", disabled=n_sel < 2):
     run_locate([r["fichier"] for r in S.passes if r.get("utiliser")])
+if n_sel < 2:
+    st.caption(f"📍 Localiser demande au moins 2 passages d'avions différents ({n_sel} choisi"
+               f"{'s' if n_sel > 1 else ''}) : choisis-les dans la liste ci-dessus ou ajoute-les avec le zoom.")
 
 # --------------------------------------------------------------------------- 5. resultats
 st.subheader("3. Résultat")
