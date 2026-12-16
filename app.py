@@ -211,6 +211,11 @@ else:
                                key="w_yt_browser",
                                help="Seulement si le site demande d'être connecté ou de prouver qu'on n'est pas un robot : "
                                     "utilise ta session du navigateur (Chrome/Edge doivent être fermés).")
+        cookie_file = st.text_input("…ou fichier cookies.txt (optionnel)", key="w_yt_cookiefile",
+                                    placeholder=r"ex. C:\Users\moi\Downloads\www.youtube.com_cookies.txt",
+                                    help="Utile si YouTube demande une vérification et que tu es sous Chrome/Edge "
+                                         "(cookies illisibles sous Windows) : exporte-les avec l'extension « Get "
+                                         "cookies.txt LOCALLY » en étant sur youtube.com.").strip().strip('"')
         go_yt = st.form_submit_button("⬇️ Télécharger l'extrait", type="primary")
     st.caption("Seule la piste audio est téléchargée, en entier une seule fois (bien plus rapide que de lire "
                "l'extrait : les sites brident la lecture en continu), puis l'extrait est découpé sans perte. "
@@ -221,6 +226,8 @@ else:
         try:
             if not url.strip():
                 raise ValueError("Colle le lien de la vidéo.")
+            if cookie_file and not os.path.isfile(os.path.expanduser(cookie_file)):
+                raise ValueError(f"Fichier cookies introuvable : {cookie_file}")
             ta = P.parse_hms(t_a)
             ta = P.yt_url_start(url) if ta is None else ta
             tb = P.parse_hms(t_b)
@@ -233,7 +240,7 @@ else:
         if S.get("file_key") != file_key:
             new_job(file_key, "youtube")
             path, meta = step("Téléchargement de l'audio", P.yt_download, url.strip(), ta, tb, S.job,
-                              browser=None if browser == "aucun" else browser)
+                              browser=cookie_file or (None if browser == "aucun" else browser))
             S.audio = path
             S.info = P.audio_info(path)
             S.info.update(from_youtube=True, start_utc=meta.get("start_utc"), start_why=meta.get("start_why", ""),

@@ -137,33 +137,64 @@ def js_runtime():
 
 def _yt(extra=None, browser=None):
     import yt_dlp
-    o = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True, socket_timeout=30, retries=5)
+    o = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True, socket_timeout=30, retries=5,
+             no_color=True)
     rt = js_runtime()
     if rt:
         o["js_runtimes"] = rt
-    if browser:
+    if browser and os.path.isfile(os.path.expanduser(browser)):      # fichier cookies.txt exporte
+        o["cookiefile"] = os.path.expanduser(browser)
+    elif browser:
         o["cookiesfrombrowser"] = (browser,)
     o.update(extra or {})
     return yt_dlp.YoutubeDL(o)
 
 
+COOKIE_HELP = ("Solutions : choisis Firefox (connecté à YouTube) dans « Cookies du navigateur », ou exporte un "
+               "fichier cookies.txt avec l'extension « Get cookies.txt LOCALLY » (Chrome/Edge/Firefox) en étant "
+               "sur youtube.com, puis indique ce fichier.")
+
+
+def _is_cookie_error(msg):
+    m = msg.lower()
+    return any(k in m for k in ("dpapi", "decrypt", "could not copy", "could not find", "cookie database",
+                                "keyring", "failed to load cookies", "cookies.txt"))
+
+
 def _yt_error(e):
-    msg = str(e)
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "").strip()
+    if _is_cookie_error(msg):
+        if "dpapi" in msg.lower():
+            return RuntimeError("Impossible de lire les cookies de Chrome/Edge/Brave : sur Windows, ces navigateurs "
+                                "les chiffrent d'une façon que yt-dlp ne sait plus déchiffrer. " + COOKIE_HELP)
+        return RuntimeError("Lecture des cookies impossible (" + msg.splitlines()[0][:160] + "). " + COOKIE_HELP)
     if "not a bot" in msg or "Sign in" in msg or "logged-in" in msg or "login" in msg.lower() \
             or "--cookies" in msg:
         return RuntimeError("Le site demande d'être connecté (ou de prouver qu'on n'est pas un robot). Connecte-toi "
-                            "au site dans ton navigateur, choisis ce navigateur dans « Cookies du navigateur » "
-                            "(Firefox de préférence ; Chrome/Edge doivent être fermés), puis réessaie.")
+                            "au site dans ton navigateur, puis donne ses cookies à l'app. " + COOKIE_HELP)
     if "Unsupported URL" in msg:
         return RuntimeError("Ce lien n'est pas reconnu : il faut la page d'une vidéo (YouTube, Twitch, Vimeo, X, "
                             "Facebook, archive.org…) ou un lien direct vers un fichier audio/vidéo.")
-    if "cookie" in msg.lower():
-        return RuntimeError("Lecture des cookies du navigateur impossible (" + msg.splitlines()[0][:200] + "). "
-                            "Ferme le navigateur ou essaie Firefox.")
-    return RuntimeError(msg.replace("ERROR: ", "")[:400])
+    return RuntimeError(msg[:400])
 
 
 def yt_info(url, browser=None):
+    """Infos de la video. Si les cookies demandes sont illisibles, reessaie sans cookies."""
+    try:
+        return _yt_info(url, browser)
+    except RuntimeError as e:
+        if not browser or not str(e).startswith(("Lecture des cookies", "Impossible de lire les cookies")):
+            raise
+        print(f"cookies illisibles ({str(e)[:90]}…) : nouvel essai sans cookies")
+        try:
+            return _yt_info(url, None)
+        except RuntimeError as e2:
+            if str(e2).startswith("Le site demande"):   # le site exige les cookies : on montre la vraie cause
+                raise e from None
+            raise
+
+
+def _yt_info(url, browser):
     try:
         with _yt(browser=browser) as y:
             info = y.extract_info(url, download=False, process=False)
@@ -185,7 +216,7 @@ def yt_info(url, browser=None):
     key = re.sub(r"[^A-Za-z0-9_-]", "_", f"{info.get('extractor_key', 'web')}_{info['id']}")[:80]
     if live is None and info.get("timestamp") and info.get("extractor_key") == "TwitchVod":
         t_live = info["timestamp"]                     # rediffusion Twitch : horodatage = debut du direct
-    return dict(id=key, url=info.get("webpage_url") or url, title=info.get("title") or info["id"],
+    return dict(id=key, url=info.get("webpage_url") or url, title=info.get("title") or info["id"], browser=browser,
                 duration=info.get("duration"),
                 channel=info.get("channel") or info.get("uploader") or "",
                 live_start_utc=pd.Timestamp(t_live, unit="s", tz="UTC") if t_live else None,
@@ -232,7 +263,7 @@ def yt_download(url, t_start=None, t_end=None, out_dir=".", progress=None, brows
                     outtmpl=os.path.join(YT_DIR, vid + ".%(ext)s"), http_chunk_size=10 * 2 ** 20,
                     concurrent_fragment_downloads=4, progress_hooks=[hook], continuedl=True)
         try:
-            with _yt(opts, browser) as y:
+            with _yt(opts, meta.get("browser")) as y:
                 y.download([meta.get("url") or url])
         except Exception as e:  # noqa: BLE001
             raise _yt_error(e) from None
