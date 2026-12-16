@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import tarfile
 import urllib.request
@@ -489,7 +490,10 @@ def build_tracks_fast(t0, t1, box, progress=None, extra_dirs=(), workers=None):
     region = super_region(box)
     files = []
     for day in utc_days(t0, t1):
-        folder = build_store(day, region, progress, extra_dirs, workers)
+        folder = _store_dir(region, day)
+        if not store_ready(region, day):   # conversion lourde et parallele : processus separe
+            run_isolated("pipeline.py", ["store", day.isoformat(), region, workers or default_workers(),
+                                         *[x for x in extra_dirs if x]], progress)
         day0 = dt.datetime.combine(day, dt.time(0), dt.timezone.utc).timestamp()
         for h in range(24):
             if day0 + (h + 1) * 3600 >= t0 and day0 + h * 3600 <= t1:
@@ -507,8 +511,40 @@ def build_tracks_fast(t0, t1, box, progress=None, extra_dirs=(), workers=None):
 
 # --------------------------------------------------------------------------- analyse audio
 def run_cli(args):
+    """Execute une commande du moteur dans CE processus (etapes legeres, sans parallelisme)."""
     a = D.build_parser().parse_args([str(x) for x in args])
     return a.fn(a)
+
+
+PROGRESS_TAG = "@@PROGRESS "
+
+
+def run_isolated(script, args, progress=None):
+    """Execute une etape lourde dans un processus Python separe et relaie sa sortie en direct.
+    Indispensable sous Windows : les processus de calcul paralleles relancent le script principal ;
+    lances depuis l'interface, ils relanceraient l'interface elle-meme. Ici, le script principal est
+    la ligne de commande du moteur, protegee par `if __name__ == "__main__"`. La memoire de l'etape
+    est aussi rendue des qu'elle se termine."""
+    cmd = [sys.executable, "-u", os.path.join(ROOT, script), *[str(x) for x in args]]
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    tail = []
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=ROOT,
+                          text=True, encoding="utf-8", errors="replace", bufsize=1) as pr:
+        for line in pr.stdout:
+            line = line.rstrip("\n")
+            if line.startswith(PROGRESS_TAG):
+                if progress:
+                    frac, _, txt = line[len(PROGRESS_TAG):].partition(" ")
+                    try:
+                        progress(float(frac), txt)
+                    except ValueError:
+                        pass
+                continue
+            print(line)
+            tail = (tail + [line])[-15:]
+    if pr.returncode:
+        msg = next((l for l in reversed(tail) if l.strip() and not l.startswith(" ")), "erreur inconnue")
+        raise RuntimeError(msg if len(msg) < 400 else msg[:400])
 
 
 def spectro(audio, out_png, tmin=None, tmax=None, fmin=40, fmax=600):
@@ -574,7 +610,7 @@ def detect(audio, job_dir, temp_c=15, workers=1):
         for f in os.listdir(outdir):
             if f.startswith("pass_") and f.endswith((".json", ".png")):
                 os.remove(os.path.join(outdir, f))
-    run_cli(["detect", audio, "--outdir", outdir, "--temp-c", temp_c, "--workers", workers])
+    run_isolated("doppler_locate.py", ["detect", audio, "--outdir", outdir, "--temp-c", temp_c, "--workers", workers])
     passes = []
     for f in sorted(os.listdir(outdir)):
         if f.startswith("pass_") and f.endswith(".json"):
@@ -653,7 +689,7 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
     args += ["--workers", workers]
     if not auto_elev:
         args.append("--no-auto-elev")
-    run_cli(args)
+    run_isolated("doppler_locate.py", args)
     res = pd.read_csv(out) if os.path.exists(out) else pd.DataFrame()
     return res, out.replace(".csv", "_best.png")
 
@@ -796,3 +832,21 @@ def passes_for_plot(passes, name_fn):
                         d=r["d_slant_m"], tc=r["t_cpa_emit_s"], c=r["c_ms"], tcpa=r["t_cpa_rx_s"],
                         tmin=float(min(r["t"])), tmax=float(max(r["t"]))))
     return out
+
+
+# --------------------------------------------------------------------------- ligne de commande
+def _cli():
+    """python pipeline.py store AAAA-MM-JJ region coeurs [dossiers d'archives...]"""
+    if len(sys.argv) >= 5 and sys.argv[1] == "store":
+        day = dt.date.fromisoformat(sys.argv[2])
+
+        def prog(f, txt):
+            print(f"{PROGRESS_TAG}{f:.4f} {txt}", flush=True)
+        build_store(day, sys.argv[3], prog, tuple(sys.argv[5:]), int(sys.argv[4]))
+    else:
+        print(_cli.__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    _cli()
