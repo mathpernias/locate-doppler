@@ -178,7 +178,7 @@ def new_job(file_key, name):
     S.passes = []
 
 
-src_kind = st.radio("Source", ["📁 Fichier audio", "▶️ Lien YouTube"], horizontal=True, key="w_src",
+src_kind = st.radio("Source", ["📁 Fichier audio", "▶️ Lien vidéo (YouTube, Twitch…)"], horizontal=True, key="w_src",
                     label_visibility="collapsed")
 if src_kind.endswith("Fichier audio"):
     up = st.file_uploader("Fichier audio (mp3, m4a, wav, mp4…)",
@@ -198,19 +198,19 @@ if src_kind.endswith("Fichier audio"):
 else:
     with st.form("yt_form", border=True):
         url = st.text_input("Lien de la vidéo", key="w_yt_url",
-                            placeholder="https://www.youtube.com/watch?v=…  (un « &t=… » dans le lien sert de début)")
+                            placeholder="YouTube, Twitch, Vimeo, X, Facebook, archive.org, lien direct .mp3/.mp4…  (un « t=… » dans le lien sert de début)")
         y1, y2, y3 = st.columns([1, 1, 1.2])
         t_a = y1.text_input("Début", key="w_yt_t0", placeholder="ex. 1:00:00 ou 1h",
                             help="Vide = début de la vidéo (ou le « t= » du lien). Formats : 1:02:03, 62:03, "
                                  "3723, 1h02m03s, 1h30, 90m.")
         t_b = y2.text_input("Fin", key="w_yt_t1", placeholder="ex. 2:30:00", help="Vide = jusqu'à la fin.")
-        browser = y3.selectbox("Cookies YouTube", ["aucun", "firefox", "chrome", "edge", "brave", "safari"],
+        browser = y3.selectbox("Cookies du navigateur", ["aucun", "firefox", "chrome", "edge", "brave", "safari"],
                                key="w_yt_browser",
-                               help="Seulement si YouTube demande de prouver qu'on n'est pas un robot : "
+                               help="Seulement si le site demande d'être connecté ou de prouver qu'on n'est pas un robot : "
                                     "utilise ta session du navigateur (Chrome/Edge doivent être fermés).")
         go_yt = st.form_submit_button("⬇️ Télécharger l'extrait", type="primary")
     st.caption("Seule la piste audio est téléchargée, en entier une seule fois (bien plus rapide que de lire "
-               "l'extrait : YouTube bride la lecture en continu), puis l'extrait est découpé sans perte. "
+               "l'extrait : les sites brident la lecture en continu), puis l'extrait est découpé sans perte. "
                "Changer le début ou la fin ne retélécharge rien. Si la vidéo est la rediffusion d'un direct, "
                "l'heure de début est remplie automatiquement. N'utilise que des vidéos publiques (webcams, défis) "
                "ou les tiennes.")
@@ -229,7 +229,7 @@ else:
         file_key = hashlib.md5(f"{url.strip()}|{ta}|{tb}".encode()).hexdigest()[:10]
         if S.get("file_key") != file_key:
             new_job(file_key, "youtube")
-            path, meta = step("Téléchargement de l'audio YouTube", P.yt_download, url.strip(), ta, tb, S.job,
+            path, meta = step("Téléchargement de l'audio", P.yt_download, url.strip(), ta, tb, S.job,
                               browser=None if browser == "aucun" else browser)
             S.audio = path
             S.info = P.audio_info(path)
@@ -270,7 +270,7 @@ else:
 if guess is not None:
     st.caption(f"Heure proposée : {guess:%d/%m/%Y %H:%M:%S} ({why}).")
 elif info.get("from_youtube"):
-    st.caption("Vidéo YouTube : la date de mise en ligne est proposée, mais ce n'est pas forcément le jour de "
+    st.caption("Vidéo en ligne : la date de mise en ligne est proposée, mais ce n'est pas forcément le jour de "
                "l'enregistrement. Vérifie (horloge à l'image, description de la vidéo).")
 t_lo, t_hi, days = P.track_window(center_utc.timestamp(), uncert, dur)
 region = P.super_region(box)

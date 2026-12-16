@@ -34,17 +34,18 @@ seule la raie de l'avion (et ses harmoniques) est gardée en suivant la courbe D
 La fenêtre de zoom s'écoute aussi (5 min maximum).
    Un même avion n'est jamais utilisé pour deux passages (sauf option dans la barre de gauche).
 
-## Depuis une vidéo YouTube
+## Depuis une vidéo en ligne
 
-Choisis **▶️ Lien YouTube**, colle le lien et indique le début et la fin de l'extrait (formats acceptés :
+Choisis **▶️ Lien vidéo**, colle le lien (YouTube, Twitch, Vimeo, X, Facebook, archive.org, ou lien direct
+vers un fichier .mp3/.mp4 : tous les sites gérés par yt-dlp) et indique le début et la fin de l'extrait (formats acceptés :
 `1:02:03`, `62:03`, `3723`, `1h02m03s`, `1h30`, `90m`). Un `&t=…` dans le lien sert de début. Seule la
 piste audio est téléchargée, en entier et une seule fois : c'est bien plus rapide que de ne lire que
 l'extrait, et changer les bornes ne retélécharge rien. L'extrait est ensuite coupé sans perte. Pour la
-rediffusion d'un direct (webcam), l'heure de début est remplie automatiquement, à une ou deux minutes près.
+rediffusion d'un direct (webcam YouTube, Twitch), l'heure de début est remplie automatiquement, à une ou deux minutes près.
 Pour une vidéo ordinaire, la date de mise en ligne est seulement proposée : vérifie le vrai jour.
 
-Si YouTube demande de « prouver qu'on n'est pas un robot », choisis ton navigateur dans **Cookies
-YouTube** (Firefox de préférence ; Chrome et Edge doivent être fermés). N'utilise que des vidéos
+Si le site demande d'être connecté ou de « prouver qu'on n'est pas un robot », choisis ton navigateur dans
+**Cookies du navigateur** (Firefox de préférence ; Chrome et Edge doivent être fermés). N'utilise que des vidéos
 publiques (webcams, défis) ou les tiennes.
 
 ## Si la détection automatique se trompe

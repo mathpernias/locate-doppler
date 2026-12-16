@@ -149,9 +149,14 @@ def _yt(extra=None, browser=None):
 
 def _yt_error(e):
     msg = str(e)
-    if "not a bot" in msg or "Sign in" in msg:
-        return RuntimeError("YouTube demande de prouver qu'on n'est pas un robot. Choisis ton navigateur dans "
-                            "« Cookies YouTube » (Firefox de préférence ; Chrome doit être fermé), puis réessaie.")
+    if "not a bot" in msg or "Sign in" in msg or "logged-in" in msg or "login" in msg.lower() \
+            or "--cookies" in msg:
+        return RuntimeError("Le site demande d'être connecté (ou de prouver qu'on n'est pas un robot). Connecte-toi "
+                            "au site dans ton navigateur, choisis ce navigateur dans « Cookies du navigateur » "
+                            "(Firefox de préférence ; Chrome/Edge doivent être fermés), puis réessaie.")
+    if "Unsupported URL" in msg:
+        return RuntimeError("Ce lien n'est pas reconnu : il faut la page d'une vidéo (YouTube, Twitch, Vimeo, X, "
+                            "Facebook, archive.org…) ou un lien direct vers un fichier audio/vidéo.")
     if "cookie" in msg.lower():
         return RuntimeError("Lecture des cookies du navigateur impossible (" + msg.splitlines()[0][:200] + "). "
                             "Ferme le navigateur ou essaie Firefox.")
@@ -161,16 +166,27 @@ def _yt_error(e):
 def yt_info(url, browser=None):
     try:
         with _yt(browser=browser) as y:
+            info = y.extract_info(url, download=False, process=False)
+            if info.get("_type") in ("playlist", "multi_video"):
+                n = len(list(info.get("entries") or []))
+                raise RuntimeError(f"Ce lien contient plusieurs vidéos ou fichiers ({n}) : ouvre celle que tu veux "
+                                   "et colle le lien de cette vidéo seule.")
             info = y.extract_info(url, download=False)
+    except RuntimeError:
+        raise
     except Exception as e:  # noqa: BLE001
         raise _yt_error(e) from None
     live = info.get("live_status")
     if live in ("is_live", "is_upcoming"):
-        raise RuntimeError("Ce direct n'est pas terminé : YouTube ne permet de télécharger la rediffusion "
+        raise RuntimeError("Ce direct n'est pas terminé : le site ne permet de télécharger la rediffusion "
                            "complète qu'une fois le direct fini.")
-    t_live = info.get("release_timestamp") if live in ("was_live", "post_live") else None
+    t_live = (info.get("release_timestamp") or info.get("timestamp")) if live in ("was_live", "post_live") else None
     up = info.get("upload_date")
-    return dict(id=info["id"], title=info.get("title") or info["id"], duration=info.get("duration"),
+    key = re.sub(r"[^A-Za-z0-9_-]", "_", f"{info.get('extractor_key', 'web')}_{info['id']}")[:80]
+    if live is None and info.get("timestamp") and info.get("extractor_key") == "TwitchVod":
+        t_live = info["timestamp"]                     # rediffusion Twitch : horodatage = debut du direct
+    return dict(id=key, url=info.get("webpage_url") or url, title=info.get("title") or info["id"],
+                duration=info.get("duration"),
                 channel=info.get("channel") or info.get("uploader") or "",
                 live_start_utc=pd.Timestamp(t_live, unit="s", tz="UTC") if t_live else None,
                 upload_date=dt.datetime.strptime(up, "%Y%m%d").date() if up else None)
@@ -213,11 +229,11 @@ def yt_download(url, t_start=None, t_end=None, out_dir=".", progress=None, brows
                     if progress:
                         progress(0.95 * frac, "Téléchargement de la piste audio")
         opts = dict(format="bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
-                    outtmpl=os.path.join(YT_DIR, "%(id)s.%(ext)s"), http_chunk_size=10 * 2 ** 20,
+                    outtmpl=os.path.join(YT_DIR, vid + ".%(ext)s"), http_chunk_size=10 * 2 ** 20,
                     concurrent_fragment_downloads=4, progress_hooks=[hook], continuedl=True)
         try:
             with _yt(opts, browser) as y:
-                y.download([url])
+                y.download([meta.get("url") or url])
         except Exception as e:  # noqa: BLE001
             raise _yt_error(e) from None
         have = [f for f in glob.glob(os.path.join(YT_DIR, vid + ".*")) if not f.endswith((".part", ".ytdl"))]
@@ -238,7 +254,7 @@ def yt_download(url, t_start=None, t_end=None, out_dir=".", progress=None, brows
     meta.update(t_start=t0, t_end=t1, source=src)
     if meta["live_start_utc"] is not None:
         meta["start_utc"] = meta["live_start_utc"] + pd.Timedelta(seconds=t0)
-        meta["start_why"] = (f"début du direct YouTube ({meta['live_start_utc'].tz_convert('UTC'):%d/%m/%Y %H:%M} UTC) "
+        meta["start_why"] = (f"début du direct ({meta['live_start_utc'].tz_convert('UTC'):%d/%m/%Y %H:%M} UTC) "
                              f"+ {fmt_hms(t0)} ; à une ou deux minutes près")
     print(f"extrait prêt : {os.path.basename(out)}")
     return out, meta
