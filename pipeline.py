@@ -139,6 +139,16 @@ def list_assets(day):
     return []
 
 
+ADSBLOL_FIRST_DAY = dt.date(2023, 1, 1)   # adsb.lol ne publie pas d'archives plus anciennes
+NO_ARCHIVE_HELP = ("Pour une date plus ancienne : OpenSky Network (accès chercheur gratuit, sur demande, requêtes "
+                   "SQL) ou ADS-B Exchange (payant ; échantillons gratuits seulement le 1er de chaque mois). "
+                   "Exporte les traces en CSV puis indique le fichier dans « Fichier de traces externe ».")
+
+
+def adsblol_covers(day):
+    return day >= ADSBLOL_FIRST_DAY
+
+
 def _day_dir(day):
     return os.path.join(DATA_DIR, day.strftime("%Y-%m-%d"))
 
@@ -183,6 +193,9 @@ def day_status(day, extra_dirs=()):
 def download_day(day, progress=None, extra_dirs=()):
     """Archive d'un jour : reutilise ce qui est deja sur le disque (cache ou dossier donne),
     reprend un telechargement interrompu, et ne telecharge que ce qui manque."""
+    if not adsblol_covers(day):
+        raise RuntimeError(f"adsb.lol n'a pas d'archives pour le {day:%d/%m/%Y} : elles commencent en "
+                           f"{ADSBLOL_FIRST_DAY:%Y}. " + NO_ARCHIVE_HELP)
     paths, verified = local_archive(day, extra_dirs)
     if verified:
         if progress:

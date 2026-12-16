@@ -64,6 +64,13 @@ Dans la section **2. Passages d'avions** :
 - Le cache des traces se vide depuis la barre de gauche. Les analyses sont gardées dans `travaux/`.
 - Utilise l'application sur tes propres enregistrements ou des défis publics.
 
+## Dates couvertes
+
+adsb.lol ne publie des archives qu'à partir de 2023. Pour une date plus ancienne, l'app prévient dès la
+saisie de la date. Exporte alors les traces d'une autre source en CSV (OpenSky Network : accès chercheur
+gratuit sur demande ; ADS-B Exchange : payant, échantillons gratuits le 1er de chaque mois) et indique le
+fichier dans **Fichier de traces externe** (barre de gauche).
+
 ## Sources de données
 
 - Traces des avions : adsb.lol, archives quotidiennes sur GitHub (licence ODbL).

@@ -133,6 +133,18 @@ with st.sidebar:
     if arch_dir and not os.path.isdir(arch_dir):
         st.caption(":orange[Dossier introuvable]")
     extra_dirs = (arch_dir,) if arch_dir and os.path.isdir(arch_dir) else ()
+    ext_tracks = os.path.expanduser(st.text_input(
+        "Fichier de traces externe (optionnel)", cfg.get("traces_externes", ""),
+        placeholder="CSV OpenSky / ADS-B Exchange, ou .parquet",
+        help="Remplace adsb.lol, par exemple pour une date d'avant 2023. Colonnes reconnues : time, icao24, "
+             "lat, lon, altitude (geoaltitude / baroaltitude / alt_ft), vitesse (velocity / gs), cap.")
+        .strip().strip('"'))
+    if ext_tracks != cfg.get("traces_externes", ""):
+        cfg["traces_externes"] = ext_tracks
+        json.dump(cfg, open(cfg_path, "w"))
+    if ext_tracks and not os.path.isfile(ext_tracks):
+        st.caption(":orange[Fichier de traces introuvable]")
+        ext_tracks = ""
     used = folder_size(P.DATA_DIR) / 1e9 if os.path.isdir(P.DATA_DIR) else 0
     st.caption(f"Cache des traces : {used:.1f} Go dans `{os.path.basename(P.DATA_DIR)}`")
     old_csv = os.path.join(P.DATA_DIR, "csv")
@@ -211,6 +223,12 @@ def day_label(d):
 
 
 day_txt = ", ".join(f"{d:%d/%m/%Y} ({day_label(d)})" for d in days)
+old_days = [d for d in days if not P.adsblol_covers(d)]
+if old_days and not ext_tracks:
+    st.warning(f"adsb.lol n'a pas d'archives avant {P.ADSBLOL_FIRST_DAY:%Y} : impossible de récupérer les traces du "
+               f"{', '.join(f'{d:%d/%m/%Y}' for d in old_days)}. {P.NO_ARCHIVE_HELP}")
+if ext_tracks:
+    st.caption(f"Traces : fichier externe `{os.path.basename(ext_tracks)}` (adsb.lol n'est pas utilisé).")
 all_ready = all(P.store_ready(region, d) for d in days)
 st.caption(f"Traces nécessaires (jours UTC) : {day_txt}. Chaque jour est téléchargé (~4 Go) et converti une seule "
            f"fois pour toute la grande région ({region.replace('_', ' ')})"
@@ -218,6 +236,9 @@ st.caption(f"Traces nécessaires (jours UTC) : {day_txt}. Chaque jour est télé
 
 # --------------------------------------------------------------------------- 3. execution
 def ensure_tracks():
+    if ext_tracks:
+        S.tracks_csv = ext_tracks
+        return
     key = (round(t_lo), round(t_hi), tuple(box))
     if S.get("tracks_key") != key or not os.path.exists(S.get("tracks_csv", "")):
         bar = st.progress(0.0, "Préparation des traces…")
