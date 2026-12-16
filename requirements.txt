@@ -9,3 +9,5 @@ certifi
 truststore
 pyarrow
 orjson
+yt-dlp[default]
+deno

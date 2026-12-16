@@ -64,6 +64,10 @@ def audio_info(path):
 def guess_start(info, tz):
     """Debut probable de l'enregistrement (Timestamp local) + explication.
     Sur iPhone (Dictaphone), creation_time est l'heure de FIN ; le nom contient l'heure de debut."""
+    if info.get("start_utc") is not None:          # extrait d'un direct YouTube : heure connue
+        return info["start_utc"].tz_convert(tz), info.get("start_why", "")
+    if info.get("from_youtube"):
+        return None, "vidéo YouTube sans heure d'enregistrement connue"
     c, dur = info["created_utc"], info["duration"] or 0
     if c is None:
         return None, "pas d'heure dans les métadonnées"
@@ -74,6 +78,170 @@ def guess_start(info, tz):
         best = min(cands, key=lambda k: abs((cands[k].hour * 60 + cands[k].minute) - (h * 60 + mi)))
         return cands[best], f"métadonnées = {best} de l'enregistrement (cohérent avec « {h} h {mi:02d} » du nom)"
     return as_end, "métadonnées supposées = fin de l'enregistrement (comme sur iPhone)"
+
+
+# --------------------------------------------------------------------------- YouTube
+YT_DIR = os.path.join(JOBS_DIR, "youtube")
+
+
+def parse_hms(txt):
+    """'1:02:03', '62:03', '3723', '1h02m03s', '1h30', '90m', '45s' -> secondes (None si vide)."""
+    s = (txt or "").strip().lower().replace(",", ".").replace(" ", "")
+    if not s:
+        return None
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) > 3 or not all(re.fullmatch(r"\d+(\.\d+)?", p) for p in parts):
+            raise ValueError(f"horodatage illisible : « {txt} »")
+        return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return float(s)
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m(?:in)?)?(?:(\d+(?:\.\d+)?)s?)?", s)
+    if not m or not any(m.groups()):
+        raise ValueError(f"horodatage illisible : « {txt} »")
+    h, mi, se = m.groups()
+    if h and mi is None and se and "s" not in s:      # '1h30' = 1 h 30 min
+        mi, se = se, None
+    return int(h or 0) * 3600 + int(mi or 0) * 60 + float(se or 0)
+
+
+def fmt_hms(sec):
+    sec = int(round(sec))
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+
+
+def yt_url_start(url):
+    """Debut indique dans le lien (…&t=1h2m3s ou ?t=3723)."""
+    m = re.search(r"[?&#](?:t|start)=([0-9hms.]+)", url or "")
+    try:
+        return parse_hms(m.group(1)) if m else None
+    except ValueError:
+        return None
+
+
+def js_runtime():
+    """Moteur JavaScript exige par yt-dlp pour YouTube (deno installe par pip, sinon deno/node du systeme)."""
+    try:
+        import deno
+        exe = deno.find_deno_bin()
+        if exe and os.path.exists(exe):
+            return {"deno": {"path": exe}}
+    except Exception:  # noqa: BLE001
+        pass
+    for name in ("deno", "node", "bun"):
+        exe = shutil.which(name)
+        if exe:
+            return {name: {"path": exe}}
+    return None
+
+
+def _yt(extra=None, browser=None):
+    import yt_dlp
+    o = dict(quiet=True, no_warnings=True, noprogress=True, noplaylist=True, socket_timeout=30, retries=5)
+    rt = js_runtime()
+    if rt:
+        o["js_runtimes"] = rt
+    if browser:
+        o["cookiesfrombrowser"] = (browser,)
+    o.update(extra or {})
+    return yt_dlp.YoutubeDL(o)
+
+
+def _yt_error(e):
+    msg = str(e)
+    if "not a bot" in msg or "Sign in" in msg:
+        return RuntimeError("YouTube demande de prouver qu'on n'est pas un robot. Choisis ton navigateur dans "
+                            "« Cookies YouTube » (Firefox de préférence ; Chrome doit être fermé), puis réessaie.")
+    if "cookie" in msg.lower():
+        return RuntimeError("Lecture des cookies du navigateur impossible (" + msg.splitlines()[0][:200] + "). "
+                            "Ferme le navigateur ou essaie Firefox.")
+    return RuntimeError(msg.replace("ERROR: ", "")[:400])
+
+
+def yt_info(url, browser=None):
+    try:
+        with _yt(browser=browser) as y:
+            info = y.extract_info(url, download=False)
+    except Exception as e:  # noqa: BLE001
+        raise _yt_error(e) from None
+    live = info.get("live_status")
+    if live in ("is_live", "is_upcoming"):
+        raise RuntimeError("Ce direct n'est pas terminé : YouTube ne permet de télécharger la rediffusion "
+                           "complète qu'une fois le direct fini.")
+    t_live = info.get("release_timestamp") if live in ("was_live", "post_live") else None
+    up = info.get("upload_date")
+    return dict(id=info["id"], title=info.get("title") or info["id"], duration=info.get("duration"),
+                channel=info.get("channel") or info.get("uploader") or "",
+                live_start_utc=pd.Timestamp(t_live, unit="s", tz="UTC") if t_live else None,
+                upload_date=dt.datetime.strptime(up, "%Y%m%d").date() if up else None)
+
+
+def yt_download(url, t_start=None, t_end=None, out_dir=".", progress=None, browser=None):
+    """Telecharge la piste audio de la video (une seule fois, gardee en cache), puis coupe [t_start, t_end]
+    sans reencodage. Telecharger toute la piste par morceaux est bien plus rapide que de lire seulement
+    l'extrait : YouTube bride les lectures en continu a la vitesse de lecture.
+    Renvoie (chemin de l'extrait, infos)."""
+    meta = yt_info(url, browser)
+    vid, total = meta["id"], meta["duration"]
+    t0 = max(0.0, t_start or 0.0)
+    t1 = min(t_end, total) if (t_end and total) else (t_end or total)
+    if total and t0 >= total:
+        raise ValueError(f"Le début ({fmt_hms(t0)}) est après la fin de la vidéo ({fmt_hms(total)}).")
+    if t1 is not None and t1 - t0 < 60:
+        raise ValueError("L'extrait doit durer au moins 1 minute (idéalement 1 h ou plus).")
+    print(f"{meta['title']} — {meta['channel']}")
+    print(f"extrait : {fmt_hms(t0)} -> {fmt_hms(t1) if t1 else 'fin'}"
+          + (f" sur {fmt_hms(total)}" if total else ""))
+    os.makedirs(YT_DIR, exist_ok=True)
+    have = [f for f in glob.glob(os.path.join(YT_DIR, vid + ".*")) if not f.endswith((".part", ".ytdl"))]
+    if have:
+        src = have[0]
+        print("piste audio déjà téléchargée : réutilisée")
+    else:
+        last = [-1.0]
+
+        def hook(d):
+            if d.get("status") == "downloading":
+                done = d.get("downloaded_bytes") or 0
+                tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                frac = done / tot if tot else 0.0
+                if frac - last[0] >= 0.05 or (frac >= 1 and last[0] < 1):
+                    last[0] = frac
+                    spd = d.get("speed") or 0
+                    print(f"téléchargement de la piste audio : {frac:4.0%} de {tot / 1e6:.0f} Mo"
+                          + (f" ({spd / 1e6:.1f} Mo/s)" if spd else ""))
+                    if progress:
+                        progress(0.95 * frac, "Téléchargement de la piste audio")
+        opts = dict(format="bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best",
+                    outtmpl=os.path.join(YT_DIR, "%(id)s.%(ext)s"), http_chunk_size=10 * 2 ** 20,
+                    concurrent_fragment_downloads=4, progress_hooks=[hook], continuedl=True)
+        try:
+            with _yt(opts, browser) as y:
+                y.download([url])
+        except Exception as e:  # noqa: BLE001
+            raise _yt_error(e) from None
+        have = [f for f in glob.glob(os.path.join(YT_DIR, vid + ".*")) if not f.endswith((".part", ".ytdl"))]
+        if not have:
+            raise RuntimeError("yt-dlp n'a produit aucun fichier.")
+        src = have[0]
+    if progress:
+        progress(0.97, "Découpe de l'extrait")
+    tag = f"{int(t0)}-{int(t1) if t1 else 'fin'}"
+    out = os.path.join(out_dir, f"youtube_{vid}_{tag}.mka")
+    cmd = [D.ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{t0:.3f}", "-i", src]
+    if t1:
+        cmd += ["-t", f"{t1 - t0:.3f}"]
+    cmd += ["-map", "0:a:0", "-vn", "-c", "copy", out]
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode != 0 or not os.path.exists(out):
+        raise RuntimeError("découpe ffmpeg impossible : " + (r.stderr.strip().splitlines() or ["?"])[-1])
+    meta.update(t_start=t0, t_end=t1, source=src)
+    if meta["live_start_utc"] is not None:
+        meta["start_utc"] = meta["live_start_utc"] + pd.Timedelta(seconds=t0)
+        meta["start_why"] = (f"début du direct YouTube ({meta['live_start_utc'].tz_convert('UTC'):%d/%m/%Y %H:%M} UTC) "
+                             f"+ {fmt_hms(t0)} ; à une ou deux minutes près")
+    print(f"extrait prêt : {os.path.basename(out)}")
+    return out, meta
 
 
 # --------------------------------------------------------------------------- traces ADS-B

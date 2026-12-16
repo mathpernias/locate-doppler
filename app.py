@@ -164,27 +164,84 @@ st.write("Dépose un fichier audio : l'application cherche les passages d'avions
          "télécharge les traces ADS-B du jour (adsb.lol), récupère l'altitude du sol et calcule où "
          "l'enregistrement a été fait.")
 
-up = st.file_uploader("Fichier audio (mp3, m4a, wav, mp4…)",
-                      type=["mp3", "m4a", "wav", "mp4", "aac", "flac", "ogg", "mov", "webm"])
-if up is None:
-    st.info("Conseils : au moins 1 h d'enregistrement, téléphone immobile, à l'abri du vent, "
-            "qualité « sans perte » si possible.")
-    st.stop()
 
-file_key = hashlib.md5(f"{up.name}{up.size}".encode()).hexdigest()[:10]
-if S.get("file_key") != file_key:
+
+def new_job(file_key, name):
+    """Nouvel enregistrement : oublie l'analyse precedente (garde les champs de saisie « w_… »)."""
     for k in list(S.keys()):
-        del S[k]
+        if not str(k).startswith("w_"):
+            del S[k]
     S.file_key = file_key
-    stem = "".join(ch if ch.isalnum() else "_" for ch in os.path.splitext(up.name)[0])[:40]
+    stem = "".join(ch if ch.isalnum() else "_" for ch in os.path.splitext(name)[0])[:40]
     S.job = os.path.join(P.JOBS_DIR, f"{stem}_{file_key}")
     os.makedirs(S.job, exist_ok=True)
-    S.audio = os.path.join(S.job, "audio" + os.path.splitext(up.name)[1].lower())
-    with open(S.audio, "wb") as fh:
-        fh.write(up.getbuffer())
-    S.info = P.audio_info(S.audio)
-    S.just_uploaded = True
     S.passes = []
+
+
+src_kind = st.radio("Source", ["📁 Fichier audio", "▶️ Lien YouTube"], horizontal=True, key="w_src",
+                    label_visibility="collapsed")
+if src_kind.endswith("Fichier audio"):
+    up = st.file_uploader("Fichier audio (mp3, m4a, wav, mp4…)",
+                          type=["mp3", "m4a", "wav", "mp4", "aac", "flac", "ogg", "mov", "webm", "mka"])
+    if up is None:
+        st.info("Conseils : au moins 1 h d'enregistrement, téléphone immobile, à l'abri du vent, "
+                "qualité « sans perte » si possible.")
+        st.stop()
+    file_key = hashlib.md5(f"{up.name}{up.size}".encode()).hexdigest()[:10]
+    if S.get("file_key") != file_key:
+        new_job(file_key, up.name)
+        S.audio = os.path.join(S.job, "audio" + os.path.splitext(up.name)[1].lower())
+        with open(S.audio, "wb") as fh:
+            fh.write(up.getbuffer())
+        S.info = P.audio_info(S.audio)
+        S.just_uploaded = True
+else:
+    with st.form("yt_form", border=True):
+        url = st.text_input("Lien de la vidéo", key="w_yt_url",
+                            placeholder="https://www.youtube.com/watch?v=…  (un « &t=… » dans le lien sert de début)")
+        y1, y2, y3 = st.columns([1, 1, 1.2])
+        t_a = y1.text_input("Début", key="w_yt_t0", placeholder="ex. 1:00:00 ou 1h",
+                            help="Vide = début de la vidéo (ou le « t= » du lien). Formats : 1:02:03, 62:03, "
+                                 "3723, 1h02m03s, 1h30, 90m.")
+        t_b = y2.text_input("Fin", key="w_yt_t1", placeholder="ex. 2:30:00", help="Vide = jusqu'à la fin.")
+        browser = y3.selectbox("Cookies YouTube", ["aucun", "firefox", "chrome", "edge", "brave", "safari"],
+                               key="w_yt_browser",
+                               help="Seulement si YouTube demande de prouver qu'on n'est pas un robot : "
+                                    "utilise ta session du navigateur (Chrome/Edge doivent être fermés).")
+        go_yt = st.form_submit_button("⬇️ Télécharger l'extrait", type="primary")
+    st.caption("Seule la piste audio est téléchargée, en entier une seule fois (bien plus rapide que de lire "
+               "l'extrait : YouTube bride la lecture en continu), puis l'extrait est découpé sans perte. "
+               "Changer le début ou la fin ne retélécharge rien. Si la vidéo est la rediffusion d'un direct, "
+               "l'heure de début est remplie automatiquement. N'utilise que des vidéos publiques (webcams, défis) "
+               "ou les tiennes.")
+    if go_yt:
+        try:
+            if not url.strip():
+                raise ValueError("Colle le lien de la vidéo.")
+            ta = P.parse_hms(t_a)
+            ta = P.yt_url_start(url) if ta is None else ta
+            tb = P.parse_hms(t_b)
+            if tb is not None and ta is not None and tb <= ta:
+                raise ValueError("La fin doit être après le début.")
+        except ValueError as e:
+            st.error(str(e))
+            st.stop()
+        file_key = hashlib.md5(f"{url.strip()}|{ta}|{tb}".encode()).hexdigest()[:10]
+        if S.get("file_key") != file_key:
+            new_job(file_key, "youtube")
+            path, meta = step("Téléchargement de l'audio YouTube", P.yt_download, url.strip(), ta, tb, S.job,
+                              browser=None if browser == "aucun" else browser)
+            S.audio = path
+            S.info = P.audio_info(path)
+            S.info.update(from_youtube=True, start_utc=meta.get("start_utc"), start_why=meta.get("start_why", ""),
+                          date_hint=meta.get("upload_date"))
+            S.yt_meta = meta
+            S.just_uploaded = True
+    if not S.get("info", {}).get("from_youtube"):
+        st.stop()
+    m = S.yt_meta
+    st.success(f"**{m['title']}** ({m['channel']}) — extrait {P.fmt_hms(m['t_start'])} → "
+               f"{P.fmt_hms(m['t_end']) if m['t_end'] else 'fin'}")
 
 info = S.info
 dur = info["duration"] or 0
@@ -195,7 +252,7 @@ guess, why = P.guess_start(info, tz)
 c1, c2, c3, c4 = st.columns([1, 1, 1, 1.4])
 c1.metric("Durée", f"{int(dur // 3600)} h {int(dur % 3600 // 60):02d} min" if dur >= 3600 else f"{dur / 60:.1f} min")
 unknown = c4.checkbox("Heure inconnue : chercher toute la journée", value=guess is None)
-d0 = guess.date() if guess is not None else dt.date.today()
+d0 = guess.date() if guess is not None else (info.get("date_hint") or dt.date.today())
 t0_ = guess.time().replace(microsecond=0) if guess is not None else dt.time(12, 0)
 day = c2.date_input("Date (locale)", d0, format="DD/MM/YYYY")
 if unknown:
@@ -212,6 +269,9 @@ else:
     uncert = uncert_min * 60.0
 if guess is not None:
     st.caption(f"Heure proposée : {guess:%d/%m/%Y %H:%M:%S} ({why}).")
+elif info.get("from_youtube"):
+    st.caption("Vidéo YouTube : la date de mise en ligne est proposée, mais ce n'est pas forcément le jour de "
+               "l'enregistrement. Vérifie (horloge à l'image, description de la vidéo).")
 t_lo, t_hi, days = P.track_window(center_utc.timestamp(), uncert, dur)
 region = P.super_region(box)
 
