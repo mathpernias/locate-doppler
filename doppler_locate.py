@@ -1190,7 +1190,7 @@ def cmd_check(a):
     if best[1] is not None:
         out["offset_s"] = float(offs[best[1]])
         out["start_utc"] = str(pd.Timestamp(t_start + offs[best[1]], unit="s", tz="UTC"))
-    for n, (ev, m) in enumerate(zip(events, M), 1):
+    for n, (ev, m, path) in enumerate(zip(events, M, a.passes), 1):
         bests = m.min(axis=1) if len(m) else np.array([])
         rows = []
         for k in np.argsort(bests)[:5]:
@@ -1212,7 +1212,9 @@ def cmd_check(a):
                              ecart_position_m=round(abs(float(np.sqrt(max(ev["d_slant_m"] ** 2 - (alt[0] - ground) ** 2,
                                                                           0.0))) - float(np.hypot(x[0], y[0])))),
                              hauteur_m=round(float(alt[0] - ground))))
-        out["passes"].append(dict(passage=n, t_cpa_s=ev["t_cpa_rx_s"] if "t_cpa_rx_s" in ev else ev["t_cpa_emit_s"],
+        gap = rows[1]["ecart_hz"] - rows[0]["ecart_hz"] if len(rows) > 1 else float("inf")
+        out["passes"].append(dict(passage=n, nom=os.path.splitext(os.path.basename(path))[0], net=round(gap, 2),
+                                  t_cpa_s=ev["t_cpa_rx_s"] if "t_cpa_rx_s" in ev else ev["t_cpa_emit_s"],
                                   v_kt=round(ev["v_ms"] * 1.944), d_m=round(ev["d_slant_m"]), avions=rows))
     # avions passes pres du point pendant l'enregistrement
     tq = np.arange(t_start - a.start_uncert, t_start + a.start_uncert + dur, 5.0)

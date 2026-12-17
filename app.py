@@ -633,14 +633,18 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
                "de l'ADS-B), des passages ou de la recherche.")
     ctxt = st.text_input("Vraie position (latitude, longitude)", key="w_truth",
                          placeholder="ex. 51.71588, 5.19204  (ou un lien Google Maps)")
-    if st.button("Vérifier ce point", disabled=not ctxt.strip() or not S.get("loc_passes")):
+    sel_now = [r["fichier"] for r in S.passes if r.get("utiliser")] or S.get("loc_passes") or []
+    st.caption(f"Passages vérifiés : ceux cochés dans la section 2 ({len(sel_now)}). Astuce : coche-les tous pour "
+               "voir lesquels correspondent vraiment à un avion des données.")
+    if st.button("Vérifier ce point", disabled=not ctxt.strip() or not sel_now or not S.get("tracks_csv")):
         try:
             clat, clon = P.parse_latlon(ctxt)
         except ValueError as e:
             st.error(str(e))
         else:
-            chk = step("Vérification du point", P.check_point, S.loc_passes, S.tracks_csv, clat, clon, S.loc_start,
-                       S.loc_uncert, S.job, temp_c, fatal=False)
+            chk = step("Vérification du point", P.check_point, sel_now, S.tracks_csv, clat, clon,
+                       S.get("loc_start", center_utc.isoformat()), S.get("loc_uncert", uncert), S.job, temp_c,
+                       fatal=False)
             if chk is not None:
                 S.check = chk
     chk = S.get("check")
@@ -670,7 +674,7 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
             for p, r in zip(chk["passes"], tops):
                 too_high = r.get("hauteur_m", 0) > p["d_m"] * (1 + dist_tol)
                 if abs(r.get("ecart_vitesse", 0)) > speed_tol or too_high or r.get("ecart_position_m", 0) > 2500:
-                    why.append(f"P{p['passage']} : l'avion {r['indicatif'] or r['icao']} passait à {r['vitesse_kt']} kt "
+                    why.append(f"{p.get('nom', 'P' + str(p['passage']))} : l'avion {r['indicatif'] or r['icao']} passait à {r['vitesse_kt']} kt "
                                f"et {r['distance_m']} m, mais la courbe a été mesurée à {p['v_kt']} kt et {p['d_m']} m "
                                "(hors tolérances) : choisis « Tolérances : larges » ou refais ce passage au zoom")
             st.warning("Le vrai point explique les passages aussi bien que le point trouvé : la recherche l'a raté. "
@@ -680,11 +684,15 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
         else:
             st.warning("Le vrai point explique les passages moins bien que le point trouvé (heure, température ou "
                        "courbes imprécises), mais des avions plausibles existent : regarde le détail ci-dessous.")
-        rows = [dict(passage=f"P{p['passage']} ({p['v_kt']} kt, {p['d_m']} m)", **{k: r.get(k) for k in (
+        rows = [dict(passage=f"{p.get('nom', 'P' + str(p['passage']))} ({p['v_kt']} kt, {p['d_m']} m)",
+                     net="✓" if p.get("net", 0) >= 0.3 else "✗ ambigu", **{k: r.get(k) for k in (
             "indicatif", "type", "helice", "ecart_hz", "decalage_s", "vitesse_kt", "distance_m", "utilise")},
             icao=r["icao"]) for p in chk["passes"] for r in p["avions"][:3]]
         if rows:
             st.markdown("**Meilleurs avions pour chaque passage, vus du vrai point**")
+            st.caption("Un bon passage : un écart < 1,5 Hz pour un avion, nettement meilleur (≥ 0,3 Hz) que le "
+                       "suivant (colonne « net »). « ✗ ambigu » : plusieurs avions collent, la courbe est trop "
+                       "courte ou trop plate pour trancher.")
             st.dataframe(pd.DataFrame(rows).rename(columns={"helice": "hélice", "ecart_hz": "écart (Hz)",
                                                             "decalage_s": "décalage (s)", "utilise": "retenu",
                                                             "vitesse_kt": "vitesse avion (kt)",
