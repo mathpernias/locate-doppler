@@ -83,7 +83,9 @@ Dans la section **2. Passages d'avions** :
 Après une localisation, active **🎯 Vérifier une position connue** sous le résultat et colle les vraies
 coordonnées. L'app donne l'erreur en km et, pour chaque passage, les avions ADS-B qui l'expliquent vus
 du vrai point. Elle dit si l'erreur vient des données (avion entendu absent de l'ADS-B, fréquent en
-Europe pour les petits avions), des passages choisis ou de la recherche.
+Europe pour les petits avions), des passages choisis ou de la recherche, et quoi changer : cocher
+« Autoriser le même avion » (avion qui fait des allers-retours) ou passer les **tolérances** en « larges »
+(courbe dont la vitesse a été mal mesurée).
 
 ## Dates couvertes
 

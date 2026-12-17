@@ -1198,9 +1198,20 @@ def cmd_check(a):
                 break
             tr = tracks[k]
             j = int(np.argmin(m[k]))
+            # ce que la recherche aurait vu : vitesse et distance de l'avion au plus pres, comparees a la mesure
+            te = t_start + offs[j] + ev["t_cpa_emit_s"]
+            la, lo, alt, gs, _ = tr.state(np.array([te]))
+            x, y = to_enu(la, lo, lat0, lon0)
+            slant = float(np.sqrt(x[0] ** 2 + y[0] ** 2 + (alt[0] - ground) ** 2))
             rows.append(dict(icao=tr.icao, indicatif=tr.callsign, type=tr.type, helice=tr.type in PROP_TYPES,
                              ecart_hz=round(float(bests[k]), 2), decalage_s=float(offs[j]),
-                             utilise=bool(best[2] and best[2][n - 1] == k)))
+                             utilise=bool(best[2] and best[2][n - 1] == k),
+                             vitesse_kt=round(float(gs[0]) * 1.944), distance_m=round(slant),
+                             ecart_vitesse=round(float(gs[0] / ev["v_ms"] - 1), 3),
+                             # la recherche place le point a sqrt(d^2-h^2) de la route : erreur de position induite
+                             ecart_position_m=round(abs(float(np.sqrt(max(ev["d_slant_m"] ** 2 - (alt[0] - ground) ** 2,
+                                                                          0.0))) - float(np.hypot(x[0], y[0])))),
+                             hauteur_m=round(float(alt[0] - ground))))
         out["passes"].append(dict(passage=n, t_cpa_s=ev["t_cpa_rx_s"] if "t_cpa_rx_s" in ev else ev["t_cpa_emit_s"],
                                   v_kt=round(ev["v_ms"] * 1.944), d_m=round(ev["d_slant_m"]), avions=rows))
     # avions passes pres du point pendant l'enregistrement

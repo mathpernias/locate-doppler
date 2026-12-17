@@ -904,11 +904,11 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
 
 # --------------------------------------------------------------------------- localisation
 def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
-           max_refine=300, auto_elev=True, box=None, same_aircraft=False, workers=1):
+           max_refine=300, auto_elev=True, box=None, same_aircraft=False, workers=1, speed_tol=0.15, dist_tol=0.3):
     out = os.path.join(job_dir, "candidats.csv")
     args = ["locate", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
             "--start-uncert", uncert_s, "--temp-c", temp_c, "--max-refine", max_refine, "--top", 10,
-            "--match-radius", 3000, "--time-tol", 8, "-o", out]
+            "--match-radius", 3000, "--time-tol", 8, "--speed-tol", speed_tol, "--dist-tol", dist_tol, "-o", out]
     if box:   # le CSV peut couvrir une zone plus grande (cache reutilise)
         args += ["--bbox", ",".join(str(v) for v in box)]
     if props_only:

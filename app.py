@@ -123,8 +123,13 @@ with st.sidebar:
     no_review = st.checkbox("Localiser sans me faire vérifier les passages", False,
                             help="Déconseillé : la détection automatique se trompe souvent sur les vrais "
                                  "enregistrements (bourdonnements, voitures).")
-    same_ac = st.checkbox("Autoriser le même avion pour deux passages", False,
-                          help="Seulement si un avion tourne en rond au-dessus du lieu.")
+    same_ac = st.checkbox("Autoriser le même avion pour deux passages", False, key="w_same_ac",
+                          help="Si un avion tourne en rond ou fait des allers-retours (photo aérienne, école de "
+                               "pilotage) au-dessus du lieu.")
+    tol = st.radio("Tolérances de la recherche", ["normales", "larges"], horizontal=True, key="w_tol",
+                   help="Larges : vitesse ±35 % et distance ±60 % au lieu de ±15 % et ±30 %. Utile quand une courbe "
+                        "est courte ou bruitée (vitesse et distance mal mesurées) ; plus lent, plus de fausses pistes.")
+    speed_tol, dist_tol = (0.35, 0.6) if tol == "larges" else (0.15, 0.3)
     st.divider()
     arch_dir = st.text_input("Dossier où tu as déjà des archives adsb.lol (optionnel)",
                              cfg.get("archives_dir", ""), placeholder=(r"ex. C:\Users\moi\Downloads" if os.name == "nt" else "ex. ~/Downloads"),
@@ -350,7 +355,7 @@ def run_locate(pass_files):
     S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
                                  S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
                                  props_only=props_only, max_refine=max_refine, box=box,
-                                 same_aircraft=same_ac, workers=workers)
+                                 same_aircraft=same_ac, workers=workers, speed_tol=speed_tol, dist_tol=dist_tol)
     S.need_review = False
     S.loc_passes, S.loc_start, S.loc_uncert = list(pass_files), center_utc.isoformat(), uncert
     S.pop("check", None)
@@ -650,9 +655,23 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
         if dkm < 2:
             st.success("La localisation a trouvé le bon endroit.")
         elif np.isfinite(ok_hz) and ok_hz <= best.residual_hz + 0.3:
+            tops = [p["avions"][0] for p in chk["passes"] if p["avions"]]
+            why = []
+            ids = [r["icao"] for r in tops]
+            if len(set(ids)) < len(ids) and not same_ac:
+                twice = ", ".join(sorted({r["indicatif"] or r["icao"] for r in tops if ids.count(r["icao"]) > 1}))
+                why.append(f"le même avion ({twice}) explique plusieurs passages : coche « Autoriser le même avion "
+                           "pour deux passages »")
+            for p, r in zip(chk["passes"], tops):
+                too_high = r.get("hauteur_m", 0) > p["d_m"] * (1 + dist_tol)
+                if abs(r.get("ecart_vitesse", 0)) > speed_tol or too_high or r.get("ecart_position_m", 0) > 2500:
+                    why.append(f"P{p['passage']} : l'avion {r['indicatif'] or r['icao']} passait à {r['vitesse_kt']} kt "
+                               f"et {r['distance_m']} m, mais la courbe a été mesurée à {p['v_kt']} kt et {p['d_m']} m "
+                               "(hors tolérances) : choisis « Tolérances : larges » ou refais ce passage au zoom")
             st.warning("Le vrai point explique les passages aussi bien que le point trouvé : la recherche l'a raté. "
-                       "Augmente « Hypothèses affinées » ou l'incertitude sur l'heure, ou ajoute un 3e passage "
-                       "pour départager.")
+                       + ("Pourquoi : " + " ; ".join(why) + ". Puis relance la localisation." if why else
+                          "Augmente « Hypothèses affinées » ou l'incertitude sur l'heure, ou ajoute un 3e passage "
+                          "pour départager."))
         elif not np.isfinite(ok_hz) or ok_hz > 3:
             st.error("Depuis le vrai point, aucun avion ADS-B n'explique ces passages : les avions entendus ne sont "
                      "pas dans les données (en Europe, beaucoup de petits avions n'émettent pas leur position), ou "
@@ -661,13 +680,15 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
         else:
             st.warning("Le vrai point explique les passages moins bien que le point trouvé (heure, température ou "
                        "courbes imprécises), mais des avions plausibles existent : regarde le détail ci-dessous.")
-        rows = [dict(passage=f"P{p['passage']} ({p['v_kt']} kt, {p['d_m']} m)", **{k: r[k] for k in (
-            "indicatif", "type", "helice", "ecart_hz", "decalage_s", "utilise")}, icao=r["icao"])
-            for p in chk["passes"] for r in p["avions"][:3]]
+        rows = [dict(passage=f"P{p['passage']} ({p['v_kt']} kt, {p['d_m']} m)", **{k: r.get(k) for k in (
+            "indicatif", "type", "helice", "ecart_hz", "decalage_s", "vitesse_kt", "distance_m", "utilise")},
+            icao=r["icao"]) for p in chk["passes"] for r in p["avions"][:3]]
         if rows:
             st.markdown("**Meilleurs avions pour chaque passage, vus du vrai point**")
             st.dataframe(pd.DataFrame(rows).rename(columns={"helice": "hélice", "ecart_hz": "écart (Hz)",
-                                                            "decalage_s": "décalage (s)", "utilise": "retenu"}),
+                                                            "decalage_s": "décalage (s)", "utilise": "retenu",
+                                                            "vitesse_kt": "vitesse avion (kt)",
+                                                            "distance_m": "distance avion (m)"}),
                          hide_index=True, use_container_width=True)
         if chk["near"]:
             st.markdown("**Avions ADS-B passés à moins de 10 km du vrai point pendant l'enregistrement**")
