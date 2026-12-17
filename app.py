@@ -127,9 +127,10 @@ with st.sidebar:
                           help="Si un avion tourne en rond ou fait des allers-retours (photo aérienne, école de "
                                "pilotage) au-dessus du lieu.")
     tol = st.radio("Tolérances de la recherche", ["normales", "larges"], horizontal=True, key="w_tol",
-                   help="Larges : vitesse ±35 % et distance ±60 % au lieu de ±15 % et ±30 %. Utile quand une courbe "
-                        "est courte ou bruitée (vitesse et distance mal mesurées) ; plus lent, plus de fausses pistes.")
-    speed_tol, dist_tol = (0.35, 0.6) if tol == "larges" else (0.15, 0.3)
+                   help="Larges : vitesse ±35 % et distance ±60 % (au lieu de ±15 % et ±30 %), accord entre passages "
+                        "±20 s et ±5 km (au lieu de ±8 s et ±3 km). Utile quand une courbe est courte ou bruitée ; "
+                        "plus lent, plus de fausses pistes.")
+    speed_tol, dist_tol, time_tol, match_r = (0.35, 0.6, 20, 5000) if tol == "larges" else (0.15, 0.3, 8, 3000)
     st.divider()
     arch_dir = st.text_input("Dossier où tu as déjà des archives adsb.lol (optionnel)",
                              cfg.get("archives_dir", ""), placeholder=(r"ex. C:\Users\moi\Downloads" if os.name == "nt" else "ex. ~/Downloads"),
@@ -355,7 +356,8 @@ def run_locate(pass_files):
     S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
                                  S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
                                  props_only=props_only, max_refine=max_refine, box=box,
-                                 same_aircraft=same_ac, workers=workers, speed_tol=speed_tol, dist_tol=dist_tol)
+                                 same_aircraft=same_ac, workers=workers, speed_tol=speed_tol, dist_tol=dist_tol,
+                                 time_tol=time_tol, match_radius=match_r)
     S.need_review = False
     S.loc_passes, S.loc_start, S.loc_uncert = list(pass_files), center_utc.isoformat(), uncert
     S.pop("check", None)
@@ -684,6 +686,24 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
         else:
             st.warning("Le vrai point explique les passages moins bien que le point trouvé (heure, température ou "
                        "courbes imprécises), mais des avions plausibles existent : regarde le détail ci-dessous.")
+        verdicts = []
+        for p in chk["passes"]:
+            if not p["avions"]:
+                continue
+            r0, nom = p["avions"][0], p.get("nom", f"P{p['passage']}")
+            net_ok = p.get("net", 0) >= 0.3
+            if r0["ecart_hz"] < 1.5 and net_ok:
+                verdicts.append(f"✅ **{nom}** : {r0['indicatif'] or r0['icao']} ({r0['type']}), {r0['ecart_hz']} Hz")
+            elif r0["ecart_hz"] < 3 and net_ok:
+                verdicts.append(f"🟡 **{nom}** : probablement {r0['indicatif'] or r0['icao']} ({r0['type']}), "
+                                f"{r0['ecart_hz']} Hz (courbe imprécise)")
+            elif r0["ecart_hz"] < 3:
+                verdicts.append(f"⚠️ **{nom}** : ambigu (plusieurs avions collent)")
+            else:
+                verdicts.append(f"❌ **{nom}** : aucun avion des données")
+        if verdicts:
+            st.markdown("**Passage par passage, vu du vrai point**  \n" + "  \n".join(verdicts))
+            st.caption("Pour localiser, garde au moins deux passages ✅ ou 🟡 d'heures différentes, décalage proche.")
         rows = [dict(passage=f"{p.get('nom', 'P' + str(p['passage']))} ({p['v_kt']} kt, {p['d_m']} m)",
                      net="✓" if p.get("net", 0) >= 0.3 else "✗ ambigu", **{k: r.get(k) for k in (
             "indicatif", "type", "helice", "ecart_hz", "decalage_s", "vitesse_kt", "distance_m", "utilise")},
