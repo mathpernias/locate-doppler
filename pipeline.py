@@ -171,7 +171,8 @@ def _yt_error(e):
     if "not a bot" in msg or "Sign in" in msg or "logged-in" in msg or "login" in msg.lower() \
             or "--cookies" in msg:
         return RuntimeError("Le site demande d'être connecté (ou de prouver qu'on n'est pas un robot). Connecte-toi "
-                            "au site dans ton navigateur, puis donne ses cookies à l'app. " + COOKIE_HELP)
+                            "au site dans ton navigateur, puis donne ses cookies à l'app. " + COOKIE_HELP
+                            + f"\n\nMessage d'origine : {msg.splitlines()[0][:250]}")
     if "Unsupported URL" in msg:
         return RuntimeError("Ce lien n'est pas reconnu : il faut la page d'une vidéo (YouTube, Twitch, Vimeo, X, "
                             "Facebook, archive.org…) ou un lien direct vers un fichier audio/vidéo.")

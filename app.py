@@ -237,10 +237,14 @@ else:
             st.error(str(e))
             st.stop()
         file_key = hashlib.md5(f"{url.strip()}|{ta}|{tb}".encode()).hexdigest()[:10]
-        if S.get("file_key") != file_key:
+        if S.get("file_key") != file_key or not S.get("info", {}).get("from_youtube"):
             new_job(file_key, "youtube")
-            path, meta = step("Téléchargement de l'audio", P.yt_download, url.strip(), ta, tb, S.job,
-                              browser=cookie_file or (None if browser == "aucun" else browser))
+            res = step("Téléchargement de l'audio", P.yt_download, url.strip(), ta, tb, S.job, fatal=False,
+                       browser=cookie_file or (None if browser == "aucun" else browser))
+            if res is None:                      # echec : le prochain clic doit reessayer
+                S.pop("file_key", None)
+                st.stop()
+            path, meta = res
             S.audio = path
             S.info = P.audio_info(path)
             S.info.update(from_youtube=True, start_utc=meta.get("start_utc"), start_why=meta.get("start_why", ""),
