@@ -384,6 +384,28 @@ def pname(r):
     return os.path.basename(r["fichier"]).replace(".json", "")
 
 
+def pass_labels(passes):
+    """Etiquette unique par passage (P03, M485…). Deux passages manuels qui commencent a la meme seconde
+    deviennent M485-790 et M485-812 ; l'etiquette est memorisee dans r['_label']."""
+    base = [P.pass_label(pname(r)) for r in passes]
+    out = {}
+    for r, b in zip(passes, base):
+        lab = b
+        if base.count(b) > 1:
+            parts = pname(r).split("_")
+            lab = f"M{parts[1]}-{parts[2]}" if pname(r).startswith("manuel_") and len(parts) > 2 else pname(r)
+        k, n = lab, 2
+        while k in out:
+            k, n = f"{lab} ({n})", n + 1
+        r["_label"] = k
+        out[k] = r
+    return out
+
+
+def plabel(r):
+    return r.get("_label") or P.pass_label(pname(r))
+
+
 @st.cache_resource(max_entries=2, show_spinner="Calcul du spectrogramme…")
 def get_spec(path, mtime):
     return P.spec_data(path)
@@ -409,7 +431,12 @@ def zoom_png(path, mtime, t0, t1, fmin, fmax, pj):
 
 mtime = os.path.getmtime(S.audio)
 spec = get_spec(S.audio, mtime)
-plot_passes = P.passes_for_plot(S.passes, pname)
+labels = pass_labels(S.passes)
+sel_key = f"sel_{S.get('sel_version', 0)}"
+if sel_key in S:            # applique la selection AVANT de dessiner (sinon tableau et image ont un tour de retard)
+    for k, r in labels.items():
+        r["utiliser"] = k in S[sel_key]
+plot_passes = P.passes_for_plot(S.passes, plabel)
 pj = json.dumps(plot_passes)
 st.image(overview_png(S.audio, mtime, pj), use_container_width=True)
 st.caption("Vue d'ensemble, une ligne = 10 min. Un passage d'avion à hélice est une courbe qui descend en S "
@@ -418,7 +445,7 @@ st.caption("Vue d'ensemble, une ligne = 10 min. Un passage d'avion à hélice es
 if S.passes:
     S.passes.sort(key=lambda r: (not r.get("utiliser"), not r.get("plausible", True), r["t_cpa_rx_s"]))
     tab = pd.DataFrame([{
-        "passage": P.pass_label(pname(r)),
+        "passage": plabel(r),
         "utilisé": "✔" if r.get("utiliser") else "",
         "moment": P._mmss(r["t_cpa_rx_s"]),
         "vitesse (kt)": round(r["v_kt"]),
@@ -429,10 +456,10 @@ if S.passes:
         "crédible": "✓" if r.get("plausible", True) and not r.get("raison") else (r.get("raison") or "✓"),
     } for r in S.passes])
     st.dataframe(tab, hide_index=True, use_container_width=True)
-    labels = {P.pass_label(pname(r)): r for r in S.passes}
-    chosen = st.multiselect("Passages utilisés pour la localisation", list(labels),
+    chosen = st.multiselect("Passages utilisés pour la localisation",
+                            sorted(labels, key=lambda k: labels[k]["t_cpa_rx_s"]),
                             default=[k for k, r in labels.items() if r.get("utiliser")],
-                            key=f"sel_{S.get('sel_version', 0)}")
+                            key=sel_key)
     for k, r in labels.items():
         r["utiliser"] = k in chosen
     st.caption("La détection automatique peut se tromper (bourdonnements de machines, voitures) : "
@@ -444,7 +471,7 @@ def clip_bytes(path, mtime, t0, t1, passe_json=None):
 
 if S.passes:
     with st.expander("🔊 Écouter un passage", expanded=False):
-        lab_all = {P.pass_label(pname(r)): r for r in S.passes}
+        lab_all = {plabel(r): r for r in S.passes}
         default = next((i for i, k in enumerate(lab_all) if lab_all[k].get("utiliser")), 0)
         k = st.selectbox("Passage", list(lab_all), index=default, key="listen_pass")
         r = lab_all[k]
@@ -480,7 +507,7 @@ if "zoom_t" not in S:
 
 def goto_pass():
     k = S.get("goto")
-    found = {P.pass_label(pname(x)): x for x in S.get("passes", [])}
+    found = {plabel(x): x for x in S.get("passes", [])}
     if k and k in found:
         r = found[k]
         S.zoom_t = (max(0.0, float(min(r["t"])) - 40), min(dur_s, float(max(r["t"])) + 40))
@@ -488,7 +515,7 @@ def goto_pass():
         S.zoom_f = (max(20, int(fr[0] * 0.8) // 5 * 5), min(1000, int(fr[1] * 1.2) // 5 * 5 + 5))
 
 
-labels_all = {P.pass_label(pname(r)): r for r in S.passes}
+labels_all = {plabel(r): r for r in S.passes}
 z1, z2 = st.columns([3, 1])
 z1.slider("Temps (s)", 0.0, dur_s, step=5.0, key="zoom_t")
 z2.selectbox("Aller au passage", ["—"] + list(labels_all), key="goto", on_change=goto_pass)
