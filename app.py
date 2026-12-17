@@ -654,7 +654,12 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
         n_props = sum(1 for r in chk["near"] if r["helice"])
         if dkm < 2:
             st.success("La localisation a trouvé le bon endroit.")
-        elif np.isfinite(ok_hz) and ok_hz <= best.residual_hz + 0.3:
+        elif not np.isfinite(ok_hz) or ok_hz > 3:
+            st.error("Depuis le vrai point, aucun avion ADS-B n'explique ces passages (écart > 3 Hz) : au moins un "
+                     "passage choisi ne correspond à aucun avion des données (avion sans ADS-B, réacteur alors que "
+                     "« Avions à hélice seulement » est coché, ou courbe mal mesurée). Change de passages. "
+                     f"Avions à hélice ADS-B passés à moins de 10 km : {n_props}.")
+        elif ok_hz <= best.residual_hz + 0.3:
             tops = [p["avions"][0] for p in chk["passes"] if p["avions"]]
             why = []
             ids = [r["icao"] for r in tops]
@@ -672,11 +677,6 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
                        + ("Pourquoi : " + " ; ".join(why) + ". Puis relance la localisation." if why else
                           "Augmente « Hypothèses affinées » ou l'incertitude sur l'heure, ou ajoute un 3e passage "
                           "pour départager."))
-        elif not np.isfinite(ok_hz) or ok_hz > 3:
-            st.error("Depuis le vrai point, aucun avion ADS-B n'explique ces passages : les avions entendus ne sont "
-                     "pas dans les données (en Europe, beaucoup de petits avions n'émettent pas leur position), ou "
-                     "les courbes choisies ne sont pas des avions. Le point trouvé est un faux appariement. "
-                     f"Avions à hélice ADS-B passés à moins de 10 km : {n_props}.")
         else:
             st.warning("Le vrai point explique les passages moins bien que le point trouvé (heure, température ou "
                        "courbes imprécises), mais des avions plausibles existent : regarde le détail ci-dessous.")
