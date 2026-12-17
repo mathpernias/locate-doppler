@@ -348,16 +348,17 @@ def ensure_tracks(fatal=True):
 
 
 def run_locate(pass_files):
-    if len(pass_files) < 2:
-        st.warning("Il faut au moins 2 passages (avec des caps différents) pour localiser. "
-                   "Ajoute-en à la main dans la section 2.")
+    if not pass_files:
+        st.warning("Choisis au moins un passage dans la section 2.")
         return
     ensure_tracks()
     S.results, S.best_png = step(f"Localisation avec {len(pass_files)} passages", P.locate, pass_files,
                                  S.tracks_csv, S.audio, center_utc.isoformat(), uncert, S.job, temp_c=temp_c,
                                  props_only=props_only, max_refine=max_refine, box=box,
                                  same_aircraft=same_ac, workers=workers, speed_tol=speed_tol, dist_tol=dist_tol,
-                                 time_tol=time_tol, match_radius=match_r)
+                                 time_tol=time_tol, match_radius=match_r,
+                                 heard=[r["fichier"] for r in S.passes])
+    S.n_loc = len(pass_files)
     S.need_review = False
     S.loc_passes, S.loc_start, S.loc_uncert = list(pass_files), center_utc.isoformat(), uncert
     S.pop("check", None)
@@ -493,7 +494,7 @@ if S.get("need_review"):
     st.info("**Étape suivante : vérifie les passages avant de localiser.** Les passages proposés sont ceux qui "
             "ressemblent le plus à des avions, mais la détection automatique peut se tromper. Contrôle-les avec le "
             "zoom (« Aller au passage »), retire les douteux, ajoute les vraies courbes en S à la main, puis clique "
-            "sur **📍 Localiser** en bas de cette section. Il faut au moins 2 passages d'avions différents.")
+            "sur **📍 Localiser** en bas de cette section. Il faut idéalement 2 passages d'avions différents (un seul donne une liste de lieux possibles).")
 if S.get("det_png") and not S.passes:
     st.warning("Aucun passage net détecté automatiquement : repère les courbes avec le zoom ci-dessous.")
 
@@ -554,11 +555,14 @@ if S.get("manual_png") and os.path.exists(S.manual_png):
 if add_block:
     st.caption(f"Pour ajouter un passage : {add_block}.")
 n_sel = sum(1 for r in S.passes if r.get("utiliser"))
-if st.button("📍 Localiser avec les passages choisis", type="primary", disabled=n_sel < 2):
+if st.button("📍 Localiser avec les passages choisis", type="primary", disabled=n_sel < 1):
     run_locate([r["fichier"] for r in S.passes if r.get("utiliser")])
-if n_sel < 2:
-    st.caption(f"📍 Localiser demande au moins 2 passages d'avions différents ({n_sel} choisi"
-               f"{'s' if n_sel > 1 else ''}) : choisis-les dans la liste ci-dessus ou ajoute-les avec le zoom.")
+if n_sel == 0:
+    st.caption("📍 Choisis au moins un passage dans la liste ci-dessus, ou ajoute-le avec le zoom.")
+elif n_sel == 1:
+    st.caption("⚠️ Un seul passage : chaque avion qui passait à ce moment donne deux lieux possibles (un de chaque "
+               "côté de sa route). Le résultat sera une **liste de lieux candidats**, pas un point sûr, et seulement "
+               f"si l'heure est connue à ±5 min environ (ici ±{uncert // 60} min). Avec 2 passages, c'est bien plus fiable.")
 
 # --------------------------------------------------------------------------- 5. resultats
 st.subheader("3. Résultat")
@@ -572,9 +576,12 @@ if res.empty:
     st.stop()
 
 best = res.iloc[0]
+single = S.get("n_loc", 2) == 1
 other = next((r for _, r in res.iloc[1:].iterrows() if km(best.lat, best.lon, r.lat, r.lon) > 2), None)
 margin = (other.rank_score - best.rank_score) if other is not None else float("inf")
-if best.residual_hz < 1.0 and margin > 0.3:
+if single:
+    conf, color = "indicative (un seul passage)", "orange" if margin > 0.3 and best.residual_hz < 1.0 else "red"
+elif best.residual_hz < 1.0 and margin > 0.3:
     conf, color = "élevée", "green"
 elif margin > 0.1 and best.residual_hz < 1.5:
     conf, color = "moyenne", "orange"
@@ -592,6 +599,22 @@ st.markdown(f"**Confiance : :{color}[{conf}]** — "
             + (" Les courbes prédites collent mal aux courbes mesurées (bon accord : moins de 1 Hz) : "
                "probablement un faux appariement, l'avion entendu n'est peut-être pas dans les données ADS-B."
                if best.residual_hz >= 1.5 else ""))
+if single:
+    zones = []
+    for _, r in res.iterrows():
+        if all(km(r.lat, r.lon, z.lat, z.lon) > 5 for z in zones):
+            zones.append(r)
+        if len(zones) == 8:
+            break
+    st.markdown("**Lieux candidats** (un seul passage : le bon lieu est souvent parmi les premiers, pas forcément "
+                "le 1er ; ajoute un 2e passage pour trancher)")
+    st.dataframe(pd.DataFrame([dict(
+        rang=i + 1, score=round(z.rank_score, 2), **{"écart (Hz)": round(z.residual_hz, 2)},
+        lieu=f"{z.lat:.5f}, {z.lon:.5f}", avion=z.aircraft.split(";")[0].split("/", 1)[-1],
+        **{"à (km) du 1er": round(km(best.lat, best.lon, z.lat, z.lon))},
+        carte=f"https://www.google.com/maps/search/?api=1&query={z.lat:.6f},{z.lon:.6f}") for i, z in enumerate(zones)]),
+        hide_index=True, use_container_width=True,
+        column_config={"carte": st.column_config.LinkColumn("carte", display_text="ouvrir")})
 st.markdown(f"[Ouvrir dans Google Maps](https://www.google.com/maps/search/?api=1&query={best.lat:.6f},{best.lon:.6f})"
             f" · avions : `{best.aircraft}`"
             + (f" · bruit des avions proches : z = {best.broadband_z:+.1f} sur {int(best.near_aircraft)} avions"

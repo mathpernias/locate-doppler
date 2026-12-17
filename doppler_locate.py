@@ -953,6 +953,10 @@ def silence_check(res, events, tracks, t_start, a, near=None):
         px, py, pz = (np.interp(tq[m], tr.t, q) for q in (x, y, z))
         dmin = np.sqrt(px ** 2 + py ** 2 + pz ** 2).min()
         if dmin < dmin_ev * a.silence_factor:
+            d_all = np.sqrt(px ** 2 + py ** 2 + pz ** 2)
+            t_rec = tq[m][int(np.argmin(d_all))] - t0          # moment du plus pres, en temps de l'enregistrement
+            if any(abs(t_rec - h) < 60 for h in getattr(a, "heard_t", [])):
+                continue                                        # on l'entend : un autre passage detecte a ce moment
             loud.append(f"{tr.icao}/{tr.callsign or '?'}@{dmin:.0f}m")
     return loud
 
@@ -1272,6 +1276,12 @@ def cmd_locate(a):
         ev["c_ms"] = c
     t_start = parse_time(a.start)
     dur = max(ev["duration_s"] for ev in events)
+    a.heard_t = [ev["t_cpa_rx_s"] for ev in events]
+    for hp in getattr(a, "heard", []) or []:
+        try:
+            a.heard_t.append(float(json.load(open(hp))["t_cpa_rx_s"]))
+        except Exception:  # noqa: BLE001
+            pass
     bbox = [float(v) for v in a.bbox.split(",")] if a.bbox else None
     types = "props" if a.props_only else (a.types.split(",") if a.types else None)
     vs = [ev["v_ms"] for ev in events]
@@ -1637,6 +1647,9 @@ def add_locate_args(q, tracks_required=True):
     q.add_argument("--max-refine", type=int, default=150, help="hypotheses affinees apres pre-classement")
     q.add_argument("--silence-factor", type=float, default=1.0)
     q.add_argument("--silence-penalty", type=float, default=0.5, help="Hz ajoutes par avion proche non entendu")
+    q.add_argument("--heard", nargs="*", default=[],
+                   help="autres passages detectes dans l'audio (non utilises) : un avion proche dont le passage "
+                        "au plus pres tombe sur l'un d'eux (±60 s) compte comme entendu")
     q.add_argument("--top", type=int, default=10)
     q.add_argument("--audio", help="audio d'origine : active le controle du bruit large bande des avions proches")
     q.add_argument("--bb-top", type=int, default=40, help="nombre de zones soumises au controle large bande")

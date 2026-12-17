@@ -905,7 +905,7 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
 # --------------------------------------------------------------------------- localisation
 def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
            max_refine=300, auto_elev=True, box=None, same_aircraft=False, workers=1, speed_tol=0.15, dist_tol=0.3,
-           time_tol=8, match_radius=3000):
+           time_tol=8, match_radius=3000, heard=()):
     out = os.path.join(job_dir, "candidats.csv")
     args = ["locate", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
             "--start-uncert", uncert_s, "--temp-c", temp_c, "--max-refine", max_refine, "--top", 10,
@@ -918,6 +918,9 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
     if same_aircraft:
         args.append("--allow-same-aircraft")
     args += ["--workers", workers]
+    extra = [h for h in heard if h not in pass_files]
+    if extra:
+        args += ["--heard", *extra]
     if not auto_elev:
         args.append("--no-auto-elev")
     run_isolated("doppler_locate.py", args)
