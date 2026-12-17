@@ -1142,6 +1142,97 @@ def prescore(cands, events, tracks, t_start, half=1200, step=600, dts=(-4.0, 0.0
 _RW = {}
 
 
+def cmd_check(a):
+    """Diagnostic sur une position connue : quels avions ADS-B expliquent chaque passage vu de ce point,
+    et quel ecart des courbes on obtiendrait si la localisation avait trouve ce point."""
+    events = [json.load(open(p)) for p in a.passes]
+    c = speed_of_sound(a.temp_c)
+    for ev in events:
+        ev["c_ms"] = c
+    t_start = parse_time(a.start)
+    dur = max(ev["duration_s"] for ev in events)
+    lat0, lon0 = a.lat, a.lon
+    box = (lat0 - 0.6, lon0 - 0.9, lat0 + 0.6, lon0 + 0.9)
+    tracks = load_tracks(a.tracks, t_start - a.start_uncert - 900, t_start + a.start_uncert + dur + 900,
+                         box, None, a.geoid_n)
+    print(f"{len(tracks)} avions ADS-B à moins de ~65 km pendant l'enregistrement")
+    ground = a.ground_elev
+    if ground is None:
+        try:
+            ground = float(fetch_elevations([lat0], [lon0])[0])
+        except Exception:  # noqa: BLE001
+            ground = 0.0
+    offs = np.arange(-a.start_uncert, a.start_uncert + 0.01, 2.0)
+    Z = np.zeros(len(offs))
+    M = []          # (passage, avion, decalage) -> ecart (Hz)
+    for ev in events:
+        M.append(np.vstack([predict_rms(ev, tr, Z, Z, t_start + offs, lat0, lon0, ground, c)[0] for tr in tracks])
+                 if tracks else np.full((0, len(offs)), np.inf))
+    out = dict(lat=lat0, lon=lon0, ground=ground, passes=[], near=[])
+    # meilleure combinaison (avions distincts) au meme decalage
+    best = (np.inf, None, None)
+    if tracks:
+        for j in range(len(offs)):
+            cols = [m[:, j] for m in M]
+            used, tot = [], 0.0
+            for col in cols:
+                order = np.argsort(col)
+                k = next((int(i) for i in order if int(i) not in used), None)
+                if k is None or not np.isfinite(col[k]):
+                    tot = np.inf
+                    break
+                used.append(k)
+                tot += col[k] ** 2
+            tot = np.sqrt(tot / len(cols))
+            if tot < best[0]:
+                best = (tot, j, used)
+    out["score_hz"] = float(best[0])
+    if best[1] is not None:
+        out["offset_s"] = float(offs[best[1]])
+        out["start_utc"] = str(pd.Timestamp(t_start + offs[best[1]], unit="s", tz="UTC"))
+    for n, (ev, m) in enumerate(zip(events, M), 1):
+        bests = m.min(axis=1) if len(m) else np.array([])
+        rows = []
+        for k in np.argsort(bests)[:5]:
+            if not np.isfinite(bests[k]):
+                break
+            tr = tracks[k]
+            j = int(np.argmin(m[k]))
+            rows.append(dict(icao=tr.icao, indicatif=tr.callsign, type=tr.type, helice=tr.type in PROP_TYPES,
+                             ecart_hz=round(float(bests[k]), 2), decalage_s=float(offs[j]),
+                             utilise=bool(best[2] and best[2][n - 1] == k)))
+        out["passes"].append(dict(passage=n, t_cpa_s=ev["t_cpa_rx_s"] if "t_cpa_rx_s" in ev else ev["t_cpa_emit_s"],
+                                  v_kt=round(ev["v_ms"] * 1.944), d_m=round(ev["d_slant_m"]), avions=rows))
+    # avions passes pres du point pendant l'enregistrement
+    tq = np.arange(t_start - a.start_uncert, t_start + a.start_uncert + dur, 5.0)
+    for tr in tracks:
+        ok = tr.valid(tq)
+        if not ok.any():
+            continue
+        la, lo, alt, gs, _ = tr.state(tq[ok])
+        x, y = to_enu(la, lo, lat0, lon0)
+        hd = np.hypot(x, y)
+        i = int(np.argmin(hd))
+        if hd[i] < a.near_km * 1000:
+            out["near"].append(dict(icao=tr.icao, indicatif=tr.callsign, type=tr.type, helice=tr.type in PROP_TYPES,
+                                    moment_s=round(float(tq[ok][i] - t_start)), distance_sol_km=round(hd[i] / 1000, 1),
+                                    hauteur_m=round(float(alt[i] - ground)), vitesse_kt=round(float(gs[i]) * 1.944)))
+    out["near"].sort(key=lambda r: r["moment_s"])
+    print(f"\npoint vérifié {lat0:.5f},{lon0:.5f} (sol {ground:.0f} m) : écart des courbes {out['score_hz']:.2f} Hz"
+          + (f", début {out['start_utc']}" if "start_utc" in out else ""))
+    for p in out["passes"]:
+        print(f"passage {p['passage']} ({p['v_kt']} kt, {p['d_m']} m) :")
+        for r in p["avions"]:
+            print(f"   {r['ecart_hz']:6.2f} Hz  {r['icao']} {r['indicatif'] or '-':8s} {r['type'] or '?':5s}"
+                  f"{' hélice' if r['helice'] else ''}  décalage {r['decalage_s']:+.0f} s{'  <- retenu' if r['utilise'] else ''}")
+    print(f"avions ADS-B passés à moins de {a.near_km:g} km : {len(out['near'])}")
+    for r in out["near"]:
+        print(f"   t={r['moment_s']:5d} s  {r['icao']} {r['indicatif'] or '-':8s} {r['type'] or '?':5s} "
+              f"{r['distance_sol_km']:5.1f} km  {r['hauteur_m']:6d} m  {r['vitesse_kt']} kt")
+    if a.output:
+        json.dump(out, open(a.output, "w"), indent=1, default=str)
+
+
 def _refine_init(events, t_start, a):
     _RW.update(events=events, t_start=t_start, a=a)
 
@@ -1642,7 +1733,24 @@ def build_parser():
     q.add_argument("--geoid-n", type=float, default=0, help="ondulation du geoide (m)")
     q.set_defaults(fn=cmd_demo)
 
+    add_check_parser(sp)
     return p
+
+
+def add_check_parser(sub):
+    q = sub.add_parser("check", help="diagnostic sur une position connue (quels avions expliquent les passages)")
+    q.add_argument("passes", nargs="+")
+    q.add_argument("--tracks", required=True)
+    q.add_argument("--lat", type=float, required=True)
+    q.add_argument("--lon", type=float, required=True)
+    q.add_argument("--start", required=True)
+    q.add_argument("--start-uncert", type=float, default=600)
+    q.add_argument("--temp-c", type=float, default=15.0)
+    q.add_argument("--geoid-n", type=float, default=0.0)
+    q.add_argument("--ground-elev", type=float, default=None)
+    q.add_argument("--near-km", type=float, default=10.0)
+    q.add_argument("-o", "--output")
+    q.set_defaults(fn=cmd_check)
 
 
 def main():

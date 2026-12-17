@@ -78,6 +78,13 @@ Dans la section **2. Passages d'avions** :
 - Le cache des traces se vide depuis la barre de gauche. Les analyses sont gardées dans `travaux/`.
 - Utilise l'application sur tes propres enregistrements ou des défis publics.
 
+## Vérifier sur un enregistrement dont on connaît le lieu
+
+Après une localisation, active **🎯 Vérifier une position connue** sous le résultat et colle les vraies
+coordonnées. L'app donne l'erreur en km et, pour chaque passage, les avions ADS-B qui l'expliquent vus
+du vrai point. Elle dit si l'erreur vient des données (avion entendu absent de l'ADS-B, fréquent en
+Europe pour les petits avions), des passages choisis ou de la recherche.
+
 ## Dates couvertes
 
 adsb.lol ne publie des archives qu'à partir de 2023. Pour une date plus ancienne, l'app prévient dès la

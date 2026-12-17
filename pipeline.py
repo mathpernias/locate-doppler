@@ -923,6 +923,26 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
     return res, out.replace(".csv", "_best.png")
 
 
+def check_point(pass_files, tracks_csv, lat, lon, start_utc, uncert_s, job_dir, temp_c=15):
+    """Diagnostic sur une position connue (voir doppler_locate.py check)."""
+    out = os.path.join(job_dir, "verification.json")
+    run_isolated("doppler_locate.py", ["check", *pass_files, "--tracks", tracks_csv, "--lat", lat, "--lon", lon,
+                                       "--start", start_utc, "--start-uncert", uncert_s, "--temp-c", temp_c,
+                                       "-o", out])
+    return json.load(open(out))
+
+
+def parse_latlon(txt):
+    """'51.71588, 5.19204' / '51.71588 5.19204' / lien Google Maps (@lat,lon) -> (lat, lon)."""
+    m = re.search(r"(-?\d{1,2}(?:\.\d+)?)\s*[,; ]\s*(-?\d{1,3}(?:\.\d+)?)", (txt or "").replace("@", " "))
+    if not m:
+        raise ValueError("Position illisible : écris « latitude, longitude », par ex. 51.71588, 5.19204")
+    lat, lon = float(m.group(1)), float(m.group(2))
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("Latitude ou longitude hors limites.")
+    return lat, lon
+
+
 # --------------------------------------------------------------------------- ecoute
 def read_clip(audio, t0, t1, sr=16000):
     """Extrait [t0, t1] de l'audio (mono, sr Hz) sans charger tout le fichier."""

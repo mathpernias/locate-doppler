@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 
+import numpy as np
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
@@ -351,6 +352,8 @@ def run_locate(pass_files):
                                  props_only=props_only, max_refine=max_refine, box=box,
                                  same_aircraft=same_ac, workers=workers)
     S.need_review = False
+    S.loc_passes, S.loc_start, S.loc_uncert = list(pass_files), center_utc.isoformat(), uncert
+    S.pop("check", None)
 
 
 go = st.button("▶ Lancer l'analyse complète", type="primary")
@@ -539,7 +542,7 @@ other = next((r for _, r in res.iloc[1:].iterrows() if km(best.lat, best.lon, r.
 margin = (other.rank_score - best.rank_score) if other is not None else float("inf")
 if best.residual_hz < 1.0 and margin > 0.3:
     conf, color = "élevée", "green"
-elif margin > 0.1:
+elif margin > 0.1 and best.residual_hz < 1.5:
     conf, color = "moyenne", "orange"
 else:
     conf, color = "faible", "red"
@@ -551,7 +554,10 @@ m3.metric(f"Début ({start_loc:%d/%m/%Y})", f"{start_loc:%H:%M:%S}")
 m4.metric("Écart des courbes", f"{best.residual_hz:.2f} Hz")
 st.markdown(f"**Confiance : :{color}[{conf}]** — "
             + (f"la 2ᵉ zone candidate est à {km(best.lat, best.lon, other.lat, other.lon):.0f} km, "
-               f"avec un score moins bon de {margin:.2f}." if other is not None else "aucune autre zone candidate."))
+               f"avec un score moins bon de {margin:.2f}." if other is not None else "aucune autre zone candidate.")
+            + (" Les courbes prédites collent mal aux courbes mesurées (bon accord : moins de 1 Hz) : "
+               "probablement un faux appariement, l'avion entendu n'est peut-être pas dans les données ADS-B."
+               if best.residual_hz >= 1.5 else ""))
 st.markdown(f"[Ouvrir dans Google Maps](https://www.google.com/maps/search/?api=1&query={best.lat:.6f},{best.lon:.6f})"
             f" · avions : `{best.aircraft}`"
             + (f" · bruit des avions proches : z = {best.broadband_z:+.1f} sur {int(best.near_aircraft)} avions"
@@ -615,3 +621,61 @@ st.dataframe(show[["rank_score", "residual_hz", "lat", "lon", "ground_elev_m", "
              hide_index=True, use_container_width=True)
 with open(os.path.join(S.job, "candidats.csv"), "rb") as fh:
     st.download_button("Télécharger tous les candidats (CSV)", fh, "candidats.csv")
+
+if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_open"):
+    st.caption("Si tu connais le vrai lieu (enregistrement test, défi résolu), l'app regarde quels avions ADS-B "
+               "expliquent chaque passage vu de ce point. Ça dit si l'erreur vient des données (avion absent "
+               "de l'ADS-B), des passages ou de la recherche.")
+    ctxt = st.text_input("Vraie position (latitude, longitude)", key="w_truth",
+                         placeholder="ex. 51.71588, 5.19204  (ou un lien Google Maps)")
+    if st.button("Vérifier ce point", disabled=not ctxt.strip() or not S.get("loc_passes")):
+        try:
+            clat, clon = P.parse_latlon(ctxt)
+        except ValueError as e:
+            st.error(str(e))
+        else:
+            chk = step("Vérification du point", P.check_point, S.loc_passes, S.tracks_csv, clat, clon, S.loc_start,
+                       S.loc_uncert, S.job, temp_c, fatal=False)
+            if chk is not None:
+                S.check = chk
+    chk = S.get("check")
+    if chk:
+        dkm = km(best.lat, best.lon, chk["lat"], chk["lon"])
+        ok_hz = chk["score_hz"]
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Erreur de la localisation", f"{dkm:.1f} km" if dkm >= 1 else f"{dkm * 1000:.0f} m")
+        c2.metric("Écart des courbes au vrai point", f"{ok_hz:.2f} Hz" if np.isfinite(ok_hz) else "aucun avion")
+        c3.metric("Écart au point trouvé", f"{best.residual_hz:.2f} Hz")
+        n_props = sum(1 for r in chk["near"] if r["helice"])
+        if dkm < 2:
+            st.success("La localisation a trouvé le bon endroit.")
+        elif np.isfinite(ok_hz) and ok_hz <= best.residual_hz + 0.3:
+            st.warning("Le vrai point explique les passages aussi bien que le point trouvé : la recherche l'a raté. "
+                       "Augmente « Hypothèses affinées » ou l'incertitude sur l'heure, ou ajoute un 3e passage "
+                       "pour départager.")
+        elif not np.isfinite(ok_hz) or ok_hz > 3:
+            st.error("Depuis le vrai point, aucun avion ADS-B n'explique ces passages : les avions entendus ne sont "
+                     "pas dans les données (en Europe, beaucoup de petits avions n'émettent pas leur position), ou "
+                     "les courbes choisies ne sont pas des avions. Le point trouvé est un faux appariement. "
+                     f"Avions à hélice ADS-B passés à moins de 10 km : {n_props}.")
+        else:
+            st.warning("Le vrai point explique les passages moins bien que le point trouvé (heure, température ou "
+                       "courbes imprécises), mais des avions plausibles existent : regarde le détail ci-dessous.")
+        rows = [dict(passage=f"P{p['passage']} ({p['v_kt']} kt, {p['d_m']} m)", **{k: r[k] for k in (
+            "indicatif", "type", "helice", "ecart_hz", "decalage_s", "utilise")}, icao=r["icao"])
+            for p in chk["passes"] for r in p["avions"][:3]]
+        if rows:
+            st.markdown("**Meilleurs avions pour chaque passage, vus du vrai point**")
+            st.dataframe(pd.DataFrame(rows).rename(columns={"helice": "hélice", "ecart_hz": "écart (Hz)",
+                                                            "decalage_s": "décalage (s)", "utilise": "retenu"}),
+                         hide_index=True, use_container_width=True)
+        if chk["near"]:
+            st.markdown("**Avions ADS-B passés à moins de 10 km du vrai point pendant l'enregistrement**")
+            nd = pd.DataFrame(chk["near"])
+            nd["moment"] = nd["moment_s"].map(lambda v: P._mmss(v) if v >= 0 else f"-{P._mmss(-v)}")
+            st.dataframe(nd[["moment", "indicatif", "type", "helice", "distance_sol_km", "hauteur_m", "vitesse_kt",
+                             "icao"]].rename(columns={"helice": "hélice", "distance_sol_km": "distance (km)",
+                                                      "hauteur_m": "hauteur (m)", "vitesse_kt": "vitesse (kt)"}),
+                         hide_index=True, use_container_width=True)
+        else:
+            st.info("Aucun avion ADS-B n'est passé à moins de 10 km du vrai point pendant l'enregistrement.")
