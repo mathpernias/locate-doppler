@@ -9,3 +9,6 @@ __pycache__/
 *.part
 # reglages locaux de l application
 reglages.json
+# tests et analyse statique
+.pytest_cache/
+.ruff_cache/

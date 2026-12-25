@@ -85,7 +85,6 @@ def ffmpeg_exe():
 def load_audio(path, sr_out=4000):
     """Lit un WAV directement ; tout autre format (mp3, m4a, mp4...) via ffmpeg."""
     if not path.lower().endswith(".wav"):
-        import shutil
         import subprocess
         raw = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", path, "-ac", "1", "-ar", str(sr_out),
                               "-f", "f32le", "-"], capture_output=True, check=True).stdout
@@ -439,10 +438,11 @@ def mask_pass(r, f, t, L):
                 L[a0:min(b0 + 1, len(f)), jj] = np.minimum(L[a0:min(b0 + 1, len(f)), jj], 0)
 
 
-def energy_scores(Lc, f, t, c, beta, tau, tc_rx, f0s, K=1.5, step=2):
+def energy_scores(Lm, f, t, c, beta, tau, tc_rx, f0s, K=1.5, step=2):
     """Score d'une courbe Doppler : energie le long de sa partie EN PENTE (|t - CPA| <= K tau),
     moins l'energie de courbes temoins decalees de +-5 % en frequence, fois sqrt(nombre de trames).
-    Un bourdonnement plat ou en escalier ne peut pas imiter la partie centrale d'une courbe en S."""
+    Un bourdonnement plat ou en escalier ne peut pas imiter la partie centrale d'une courbe en S.
+    Lm : spectrogramme deja passe au maximum glissant sur 3 bins de frequence (voir energy_search)."""
     v = beta * c
     d = tau * v
     jj = np.arange(np.searchsorted(t, tc_rx - K * tau), np.searchsorted(t, tc_rx + K * tau), step)
@@ -454,19 +454,20 @@ def energy_scores(Lc, f, t, c, beta, tau, tc_rx, f0s, K=1.5, step=2):
 
     def en(scale):
         fi = np.clip(np.round(np.outer(f0s * scale, g) / df).astype(int), 1, len(f) - 2)
-        return np.maximum(np.maximum(Lc[fi, jj], Lc[fi - 1, jj]), Lc[fi + 1, jj]).mean(axis=1)
+        return Lm[fi, jj].mean(axis=1)
 
     return (en(1.0) - 0.5 * (en(0.95) + en(1.05))) * np.sqrt(len(jj))
 
 
 def energy_search(Lc, f, t, c, tc0, f0c, beta_min=0.12, beta_max=0.5):
     """Recherche grossiere puis fine de (vitesse, distance, instant, f0) maximisant energy_scores."""
+    Lm = ndimage.maximum_filter1d(Lc, 3, axis=0, mode="nearest")   # calcule une fois, relu ~60 000 fois
     def grid(betas, taus, tcs, f0s):
         best = (-1e9, None)
         for b in betas:
             for ta in taus:
                 for tc in tcs:
-                    sc = energy_scores(Lc, f, t, c, b, ta, tc, f0s)
+                    sc = energy_scores(Lm, f, t, c, b, ta, tc, f0s)
                     i = int(np.argmax(sc))
                     if sc[i] > best[0]:
                         best = (float(sc[i]), (b, ta, tc, f0s[i]))
@@ -1000,7 +1001,6 @@ def http_open(req, timeout=30):
 
 def fetch_elevations(lats, lons):
     """Altitude du sol (m) via l'API Open-Meteo (Copernicus DEM GLO-90, 90 m). None si hors ligne."""
-    import urllib.request
     out = []
     for i in range(0, len(lats), 100):
         la = ",".join(f"{v:.5f}" for v in lats[i:i + 100])
@@ -1024,7 +1024,7 @@ def fetch_elevations(lats, lons):
 def event_candidates(ev, tracks, t_start, a):
     """Pour chaque avion et chaque instant ou sa vitesse colle au passage, les 2 points du sol
     (de part et d'autre de sa route) a la bonne distance, avec l'heure de debut correspondante."""
-    c, d, v, tce = ev["c_ms"], ev["d_slant_m"], ev["v_ms"], ev["t_cpa_emit_s"]
+    d, v, tce = ev["d_slant_m"], ev["v_ms"], ev["t_cpa_emit_s"]
     lo_t, hi_t = t_start - a.start_uncert + tce, t_start + a.start_uncert + tce
     g0 = a.ground_elev or 0.0
     out = {"lat": [], "lon": [], "off": [], "k": []}
