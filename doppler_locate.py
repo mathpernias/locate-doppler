@@ -650,6 +650,9 @@ def cmd_detect(a):
         kept.append(r)
         mask_pass(r, f, t, Lw)
     kept.sort(key=lambda r: r["t_cpa_rx_s"])
+    if kept:
+        print("suivi des raies (virages compris)...")
+        add_ridges(kept, whiten_spectrogram(*compute_spectrogram(x, sr, 1.0, 0.25, fmax=1400)))
     os.makedirs(a.outdir, exist_ok=True)
     paths = []
     print(f"\n{len(kept)} passage(s) d'avion detecte(s) :")
@@ -1281,6 +1284,8 @@ def cmd_check(a):
     Z = np.zeros(len(offs))
     M = []          # (passage, avion, decalage) -> ecart (Hz)
     for ev in events:
+        rt, rf = ridge_of(ev)                  # raie complete, virages compris
+        ev = dict(ev, t=rt.tolist(), f=rf.tolist())
         M.append(np.vstack([predict_rms(ev, tr, Z, Z, t_start + offs, lat0, lon0, ground, c)[0] for tr in tracks])
                  if tracks else np.full((0, len(offs)), np.inf))
     out = dict(lat=lat0, lon=lon0, ground=ground, passes=[], near=[])
@@ -1557,7 +1562,7 @@ def cmd_locate(a):
             pass
 
 
-def export_paths(res, events, tracks, t_start, out_json, half=240.0):
+def export_paths(res, events, tracks, t_start, out_json, half=240.0, nums=None):
     """Trajectoires ADS-B des avions retenus autour de leur passage (+-4 min), pour la carte finale."""
     t0 = t_start + res["offset"]
     avions = []
@@ -1568,7 +1573,7 @@ def export_paths(res, events, tracks, t_start, out_json, half=240.0):
         ok = tr.valid(tq)
         lat, lon, alt, gs, trk = tr.state(tq)
         la_c, lo_c, al_c, gs_c, tk_c = tr.state(np.array([tce]))
-        avions.append(dict(passage=n, icao=tr.icao, indicatif=tr.callsign, type=tr.type,
+        avions.append(dict(passage=nums[n - 1] if nums else n, icao=tr.icao, indicatif=tr.callsign, type=tr.type,
                            chemin=[[float(o), float(a_)] for o, a_, v in zip(lon, lat, ok) if v],
                            cpa=[float(lo_c[0]), float(la_c[0])], altitude_cpa_m=float(al_c[0] - res["ground"]),
                            vitesse_kt=float(gs_c[0] / KT), cap_deg=float(tk_c[0]),
@@ -1578,39 +1583,480 @@ def export_paths(res, events, tracks, t_start, out_json, half=240.0):
 
 
 def plot_best(res, events, tracks, t_start, a):
+    """Une vignette par passage : ce qu'on entend (points) et ce que predit le vol reel vu du lieu (ligne)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter
     c = events[0]["c_ms"]
-    fig, axs = plt.subplots(1, len(events), figsize=(6 * len(events), 4), squeeze=False)
-    for ax, ev, k in zip(axs[0], events, res["tracks"]):
-        ev2 = dict(ev)
-        ev2["t"], ev2["f"] = ev["t"], ev["f"]
+    n = len(events)
+    ncol = min(n, 3)
+    nrow = int(math.ceil(n / ncol))
+    fig, axs = plt.subplots(nrow, ncol, figsize=(max(9, 5.2 * ncol), 3.6 * nrow), squeeze=False)
+    for ax in axs.ravel()[n:]:
+        ax.axis("off")
+    z0 = np.zeros(1)
+    for ax, ev, k in zip(axs.ravel(), events, res["tracks"]):
         tr = tracks[k]
-        t = np.asarray(ev["t"])
-        f = np.asarray(ev["f"])
-        # courbe predite pour tous les points
-        rms, f0 = predict_rms(ev, tr, np.array([0.0]), np.array([0.0]), t_start + res["offset"],
-                              res["lat"], res["lon"], res["ground"], c, max_pts=10 ** 6)
-        px, py, pz = tr.enu(res["lat"], res["lon"], res["ground"])
-        te = t_start + res["offset"] + t
-        tq = te.copy()
-        for _ in range(8):
-            ip = lambda y: np.interp(te, tr.t, y)
-            te = tq - np.sqrt(ip(px) ** 2 + ip(py) ** 2 + ip(pz) ** 2) / c
-        ip = lambda y: np.interp(te, tr.t, y)
-        dx, dy, dz = -ip(px), -ip(py), -ip(pz)
-        r = np.sqrt(dx * dx + dy * dy + dz * dz)
-        trk = np.radians(tr.trk_u)
-        vr = (np.interp(te, tr.t, tr.gs * np.sin(trk)) * dx + np.interp(te, tr.t, tr.gs * np.cos(trk)) * dy
-              + np.interp(te, tr.t, tr.vz) * dz) / r
-        ax.plot(t, f, ".", ms=3, label="audio")
-        ax.plot(t, f0[0] * c / (c - vr), "r-", label=f"ADS-B {tr.icao} {tr.callsign}")
-        ax.set_title(f"residu {rms[0]:.2f} Hz")
-        ax.set_xlabel("temps (s)")
-        ax.legend(fontsize=8)
+        t, f = np.asarray(ev["t"], float), np.asarray(ev["f"], float)
+        off = t_start + res["offset"]
+        rms, f0 = predict_rms(ev, tr, z0, z0, off, res["lat"], res["lon"], res["ground"], c, max_pts=10 ** 6)
+        g = traj_doppler(tr, off + t.min(), int(t.max() - t.min()) + 1, res["lat"], res["lon"], z0, z0, res["ground"], c)[0]
+        ax.plot(t, f, "o", ms=2.6, color="#0089be", alpha=0.55, label="entendu")
+        ax.plot(t.min() + np.arange(len(g)), f0[0] * g, "-", lw=1.8, color="#d62728", label="calculé depuis le vol réel")
+        ax.set_title(f"{tr.callsign or tr.icao} ({tr.type or '?'})  ·  écart {rms[0]:.2f} Hz", fontsize=11)
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v) // 60}:{int(v) % 60:02d}"))
+        ax.set_ylabel("Hz")
+        ax.grid(alpha=0.25)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.legend(fontsize=8, frameon=False)
     fig.tight_layout()
     fig.savefig(a.output.rsplit(".", 1)[0] + "_best.png", dpi=110)
+    plt.close(fig)
+
+
+# --------------------------------------------------------------------------- recherche par trajectoire
+# L'ajustement classique suppose un avion en ligne droite a vitesse constante. Un avion qui tourne (photo
+# aerienne, ecole de pilotage) laisse une courbe avec des bosses : l'ajustement donne alors une vitesse fausse et
+# la bonne hypothese n'est jamais creee. Ici, on suit la raie entiere, virages compris, et on la compare
+# directement a la trajectoire ADS-B de chaque avion, vue d'une grille de lieux possibles.
+RIDGE_STEP = 0.25          # pas en frequence du suivi (Hz)
+RIDGE_MIN_S = 25           # duree minimale d'une raie exploitable (s)
+
+
+def whiten_spectrogram(f, t, L, fmax=1400.0):
+    """Spectrogramme moyenne sur 1 s, moins la mediane des frequences voisines (+-15 Hz) : une bouffee de vent
+    ou un jet, qui monte partout a la fois, disparait ; une raie fine reste. Renvoie (temps, freq, Z[temps, freq])."""
+    from scipy.ndimage import median_filter
+    q = f <= fmax
+    n = max(1, int(round(1.0 / (t[1] - t[0]))))
+    m = len(t) // n * n
+    Z = np.asarray(L[q][:, :m], dtype=np.float32).reshape(int(q.sum()), -1, n).mean(2).T
+    w = int(round(30 / (f[1] - f[0]))) | 1
+    return t[:m].reshape(-1, n).mean(1), f[q], Z - median_filter(Z, size=(1, w), mode="nearest")
+
+
+def follow_ridge(white, ev, span=240.0, max_slope=3.0, penalty=8.0, harm=0.5, min_level=6.0, horizon=20, commit=8,
+                 max_gap=3):
+    """Suit la raie d'un passage detecte dans les deux sens a partir de ses 10 s les plus nettes.
+    Programmation dynamique sur (frequence, pente) : changer de pente coute cher. Le chemin est decide par morceaux
+    de `commit` s en ne regardant que `horizon` s devant : sur un horizon long, le suivi quitterait une raie faible
+    pour une voisine plus forte. Il s'arrete quand la raie disparait plus de `max_gap` s.
+    La 2e harmonique est ajoutee pour departager deux raies proches. Renvoie (t, f) ou None.
+    Reglages mesures sur 6 passages a trajectoire connue (Oyster Bay, polder neerlandais) : environ 1 Hz d'ecart
+    quadratique ou moins, au moins 95 % des points a moins de 2 Hz de la vraie courbe. Un seuil ou un trou plus
+    permissif allonge les raies mais finit par suivre une raie voisine (jusqu'a 9 Hz d'ecart)."""
+    tt, ff, Z = white
+    pt, pf = np.asarray(ev["t"], float), np.asarray(ev["f"], float)
+    order = np.argsort(pt)
+    pt, pf = pt[order], pf[order]
+    dt = float(tt[1] - tt[0])
+    F = np.arange(max(35.0, pf.min() * 0.6), min(pf.max() * 1.6, ff[-1] / 2), RIDGE_STEP)
+    a, b = np.searchsorted(tt, [ev["t_cpa_rx_s"] - span, ev["t_cpa_rx_s"] + span])
+    T = tt[a:b]
+    if len(T) < RIDGE_MIN_S or len(F) < 40:
+        return None
+    E = np.stack([np.interp(F, ff, z) + harm * np.interp(2 * F, ff, z) for z in Z[a:b]])
+    E = np.clip(E, -3.0, 15.0).astype(np.float32)
+    fi = np.interp(T, pt, pf)
+    lev = np.array([np.interp(x, F, e) for x, e in zip(fi, E)])
+    lev[(T < pt[0]) | (T > pt[-1])] = -9.0
+    i0 = int(np.convolve(lev, np.ones(10) / 10, "same").argmax())
+    S = int(round(max_slope * dt / RIDGE_STEP))
+    n_s, n_f = 2 * S + 1, len(F)
+    turns = np.arange(-3, 4)
+
+    def decode(rows, A):
+        """Meilleur chemin sur `rows` depuis les scores A[pente, frequence] ; renvoie [(pente, frequence)]."""
+        back = []
+        for row in rows:
+            pad = np.full((n_s + 6, n_f), -1e18, np.float32)
+            pad[3:-3] = A
+            cand = np.stack([pad[3 - d: 3 - d + n_s] - penalty * d * d for d in turns])
+            arg = cand.argmax(0)
+            best = np.take_along_axis(cand, arg[None], 0)[0]
+            A = np.full_like(A, -1e18)
+            for s in range(n_s):
+                v = s - S
+                if v >= 0:
+                    A[s, v:] = best[s, :n_f - v]
+                else:
+                    A[s, :v] = best[s, -v:]
+            A += row
+            back.append(arg.astype(np.int8))
+        s, j = np.unravel_index(int(A.argmax()), A.shape)
+        path = []
+        for arg in back[::-1]:
+            path.append((int(s), int(j)))
+            j0 = int(np.clip(j - (s - S), 0, n_f - 1))
+            s, j = int(np.clip(s - turns[arg[s, j0]], 0, n_s - 1)), j0
+        return path[::-1]
+
+    def walk(rows):
+        """Frequences suivies dans un sens, et nombre de secondes gardees."""
+        A = np.full((n_s, n_f), -1e9, np.float32)
+        A[:, np.abs(np.arange(n_f) - int(np.abs(F - fi[i0]).argmin())) <= 6] = 0.0
+        out, n, last = [], 0, 0
+        while n < len(rows):
+            path = decode(rows[n: n + horizon], A)[:commit]
+            out += [j for _, j in path]
+            n += len(path)
+            e = rows[np.arange(n), out]
+            lv = np.convolve(np.pad(e, 2, "edge"), np.ones(5) / 5, "valid")
+            good = np.flatnonzero(lv > min_level)
+            last = int(good[-1]) + 1 if len(good) else 0
+            if n - last > max_gap:
+                break
+            A = np.full((n_s, n_f), -1e9, np.float32)
+            A[path[-1]] = 0.0
+        return out[:last]
+
+    fw, bw = walk(E[i0:]), walk(E[:i0][::-1]) if i0 else []
+    path = np.array(bw[::-1] + fw, dtype=int)
+    if len(path) < RIDGE_MIN_S:
+        return None
+    return T[i0 - len(bw): i0 + len(fw)], F[path]
+
+
+def add_ridges(events, white):
+    """Ajoute a chaque passage sa raie suivie (cles raie_t et raie_f ; None si rien d'exploitable)."""
+    for ev in events:
+        r = follow_ridge(white, ev)
+        ev["raie_t"], ev["raie_f"] = (None, None) if r is None else (np.round(r[0], 3).tolist(), r[1].tolist())
+    return events
+
+
+def ridge_of(ev):
+    """Raie d'un passage, reechantillonnee toutes les secondes ; a defaut, les points de l'ajustement."""
+    t, f = (ev["raie_t"], ev["raie_f"]) if ev.get("raie_t") else (ev["t"], ev["f"])
+    t, f = np.asarray(t, float), np.asarray(f, float)
+    o = np.argsort(t)
+    g = np.arange(t[o][0], t[o][-1] + 1e-6, 1.0)
+    return g, np.interp(g, t[o], f[o])
+
+
+def traj_doppler(tr, t0, n, lat0, lon0, gx, gy, ground, c):
+    """Facteur Doppler f_recu/f_emis d'un avion pour chaque lieu (gx, gy), aux instants de RECEPTION t0, t0+1, …
+    (n valeurs). NaN hors des donnees. Tire des positions seules (pas de la vitesse annoncee)."""
+    te = np.arange(t0 - 60.0, t0 + n + 1.0)                    # le son met jusqu'a 60 s (20 km)
+    ok = tr.valid(te)
+    x, y = to_enu(np.interp(te, tr.t, tr.lat), np.interp(te, tr.t, tr.lon), lat0, lon0)
+    z = np.interp(te, tr.t, tr.alt) - ground
+    k = np.ones(5) / 5                                         # positions ADS-B espacees : on lisse les cassures
+    x, y = (np.convolve(np.pad(v, 2, "edge"), k, "valid") for v in (x, y))
+    x = np.where(ok, x, np.nan)
+    r = np.sqrt((x - gx[:, None]) ** 2 + (y - gy[:, None]) ** 2 + z ** 2)
+    ta = te + r / path_sound_speed(c, z)
+    g = 1.0 / np.gradient(ta, axis=1)
+    tq = t0 + np.arange(n)
+    return np.stack([np.interp(tq, a, b, left=np.nan, right=np.nan) for a, b in zip(ta, g)])
+
+
+def _fit_level(H, f, keep=1.0):
+    """Ecart quadratique (Hz) entre f et f0*H, f0 libre. keep < 1 : ignore la pire fraction des points (le suivi
+    peut deraper en bout de raie)."""
+    f0 = (H * f).sum(-1) / (H * H).sum(-1)
+    e = np.abs(f0[..., None] * H - f)
+    if keep < 1.0:
+        m = e <= np.quantile(e, keep, axis=-1, keepdims=True)
+        f0 = (H * f * m).sum(-1) / np.maximum((H * H * m).sum(-1), 1e-9)
+        e = np.abs(f0[..., None] * H - f)
+        return np.sqrt((e ** 2 * m).sum(-1) / m.sum(-1))
+    return np.sqrt((np.minimum(e, 6.0) ** 2).mean(-1))
+
+
+_TJ = {}
+
+
+def _traj_init(tracks, ridges, cfg):
+    _TJ.update(tracks=tracks, ridges=ridges, cfg=cfg)
+
+
+def _traj_coarse(job):
+    """Recherche grossiere d'un avion pour une raie : tous les lieux a moins de rmax de sa route (pas de 1 km),
+    toutes les heures de debut possibles (pas de 4 s). Renvoie les meilleurs couples (ecart, lat, lon, decalage)."""
+    e, k = job
+    tr, (t, f), g = _TJ["tracks"][k], _TJ["ridges"][e], _TJ["cfg"]
+    c, ground, rmax, step = g["c"], g["ground"], g["rmax"], g["step"]
+    beta = min(float(np.nanmax(tr.gs)) * 1.05 / c, 0.9)
+    if (f.max() - 1.0) / (f.min() + 1.0) > (1 + beta) / (1 - beta):
+        return []                                              # avion trop lent pour une telle variation
+    sel = np.unique(np.linspace(0, len(t) - 1, min(len(t), 40)).astype(int))
+    mid, out = 0.5 * (t[0] + t[-1]), []
+    offs_all = np.arange(-g["uncert"], g["uncert"] + 0.1, g["dt"])
+    for s in range(0, len(offs_all), 120):
+        offs = offs_all[s: s + 120]
+        ta = g["t_start"] + offs + mid - 0.5 * rmax / c
+        offs, ta = offs[tr.valid(ta)], ta[tr.valid(ta)]
+        if not len(offs):
+            continue
+        la, lo, _, _, _ = tr.state(ta)
+        lat0, lon0 = float(la[len(la) // 2]), float(lo[len(lo) // 2])
+        px, py = to_enu(la, lo, lat0, lon0)
+        X, Y = np.meshgrid(np.arange(px.min() - rmax, px.max() + rmax + 1, step),
+                           np.arange(py.min() - rmax, py.max() + rmax + 1, step))
+        X, Y = X.ravel(), Y.ravel()
+        cla, clo = from_enu(X, Y, lat0, lon0)
+        if g["bbox"]:
+            b = g["bbox"]
+            m = (cla >= b[0]) & (cla <= b[2]) & (clo >= b[1]) & (clo <= b[3])
+            X, Y, cla, clo = X[m], Y[m], cla[m], clo[m]
+        near = (X[:, None] - px) ** 2 + (Y[:, None] - py) ** 2 <= rmax ** 2
+        used = np.flatnonzero(near.any(1))
+        if not len(used):
+            continue
+        t0 = g["t_start"] + offs[0] + t[0]
+        n = int(offs[-1] - offs[0] + t[-1] - t[0]) + 2
+        for u in range(0, len(used), 400):
+            cell = used[u: u + 400]
+            G = traj_doppler(tr, t0, n, lat0, lon0, X[cell], Y[cell], ground, c)
+            ci, oi = np.nonzero(near[cell])
+            idx = np.round(offs[oi] - offs[0]).astype(int)[:, None] + np.round(t[sel] - t[0]).astype(int)
+            lev = np.full(near[cell].shape, np.inf)
+            lev[ci, oi] = np.nan_to_num(_fit_level(G[ci[:, None], idx], f[sel]), nan=np.inf)
+            jb = lev.argmin(1)
+            v = lev[np.arange(len(cell)), jb]
+            out += [(float(v[i]), float(cla[cell[i]]), float(clo[cell[i]]), float(offs[jb[i]]), e, k)
+                    for i in np.flatnonzero(v < g["max_hz"])]
+    out.sort(key=lambda r: r[0])
+    kept = []
+    for r in out:                                              # un seul representant par ~2,5 km et ~30 s
+        if all(abs(r[3] - q[3]) > 30 or np.hypot(*to_enu(r[1], r[2], q[1], q[2])) > 2500 for q in kept):
+            kept.append(r)
+        if len(kept) >= 25:
+            break
+    return kept
+
+
+def _traj_near(lat, lon, off, e0, k0):
+    """Pour chaque raie, avions assez proches du lieu au moment de cette raie."""
+    tracks, g, ks = _TJ["tracks"], _TJ["cfg"], []
+    for e, (t, _) in enumerate(_TJ["ridges"]):
+        ta = g["t_start"] + off + 0.5 * (t[0] + t[-1]) - 15.0
+        near = [k0] if e == e0 else []
+        for k, tr in enumerate(tracks):
+            if k not in near and tr.t[0] <= ta <= tr.t[-1]:
+                i = int(np.clip(np.searchsorted(tr.t, ta), 0, len(tr.t) - 1))
+                if np.hypot(*to_enu(tr.lat[i], tr.lon[i], lat, lon)) < g["rmax"] * 1.4:
+                    near.append(k)
+        ks.append(near)
+    return ks
+
+
+def _traj_joint(lat, lon, X, Y, offs, ks, ground, pts, keep):
+    """Ecart commun a toutes les raies pour une grille de lieux et d'heures : chaque raie prend l'avion qui
+    l'explique le mieux (le meme ou un autre). Un passage parasite est plafonne : il ne ruine pas le bon lieu."""
+    tracks, ridges, g = _TJ["tracks"], _TJ["ridges"], _TJ["cfg"]
+    shape, tot, who, lev_e, n_tot = (len(X), len(offs)), 0.0, [], [], 0
+    for (t, f), near in zip(ridges, ks):
+        sel = np.unique(np.linspace(0, len(t) - 1, min(len(t), pts)).astype(int))
+        idx = np.round(offs - offs[0]).astype(int)[:, None] + np.round(t[sel] - t[0]).astype(int)
+        L = np.full((max(1, len(near)), *shape), np.inf)
+        for q, k in enumerate(near):
+            G = traj_doppler(tracks[k], g["t_start"] + offs[0] + t[0], int(offs[-1] - offs[0] + t[-1] - t[0]) + 2,
+                             lat, lon, X, Y, ground, g["c"])
+            L[q] = np.nan_to_num(_fit_level(G[:, idx], f[sel], keep), nan=np.inf)
+        who.append(L.argmin(0))
+        lev_e.append(L.min(0))
+        tot = tot + len(t) * np.minimum(lev_e[-1], g["cap"]) ** 2
+        n_tot += len(t)
+    return np.sqrt(tot / n_tot), who, lev_e
+
+
+def _traj_prescore(job):
+    """Ecart commun rapide (grille de 9 points) d'un lieu issu de la comparaison grossiere."""
+    v, lat, lon, off, e0, k0 = job
+    X, Y = (q.ravel() for q in np.meshgrid([-600.0, 0.0, 600.0], [-600.0, 0.0, 600.0]))
+    offs = off + np.array([-4.0, 0.0, 4.0])
+    ks = _traj_near(lat, lon, off, e0, k0)
+    tot, _, _ = _traj_joint(lat, lon, X, Y, offs, ks, _TJ["cfg"]["ground"], 30, 1.0)
+    i, j = np.unravel_index(int(tot.argmin()), tot.shape)
+    la, lo = from_enu(X[i], Y[i], lat, lon)
+    return float(tot[i, j]), float(la), float(lo), float(offs[j]), e0, k0
+
+
+def _traj_refine(job):
+    """Affine un lieu et son heure de debut sur toutes les raies a la fois."""
+    _, lat, lon, off, e0, k0, ground = job
+    g = _TJ["cfg"]
+    ks = _traj_near(lat, lon, off, e0, k0)
+    best = None
+    for half, step, d_off, s_off in ((1800, 600, 8, 2), (600, 150, 3, 1), (150, 30, 1, 1)):
+        ax = np.arange(-half, half + 1, step, dtype=float)
+        X, Y = (q.ravel() for q in np.meshgrid(ax, ax))
+        offs = off + np.arange(-d_off, d_off + 1, s_off)
+        tot, who, lev = _traj_joint(lat, lon, X, Y, offs, ks, ground, 120, 0.9)
+        i, j = np.unravel_index(int(tot.argmin()), tot.shape)
+        la, lo = from_enu(X[i], Y[i], lat, lon)
+        lat, lon, off = float(la), float(lo), float(offs[j])
+        ids = [near[int(w[i, j])] if near and lv[i, j] < g["cap"] else None for near, w, lv in zip(ks, who, lev)]
+        best = dict(score_hz=float(tot[i, j]), lat=lat, lon=lon, offset=off, tracks=ids, ground=float(ground),
+                    levels=[float(lv[i, j]) for lv in lev])
+        ks = [[k] if k is not None else [] for k in ids]
+    return best
+
+
+def traj_search(tracks, ridges, cfg, a, say, elevation=True, max_refine=None):
+    """Recherche complete (grossiere, croisement des raies, affinage) ; resultats tries du meilleur au moins bon."""
+    jobs = [(e, k) for k in range(len(tracks)) for e in range(len(ridges))]
+    workers = max(1, int(a.workers or 1))
+    max_refine = max_refine or a.max_refine
+    pool = None
+    if workers > 1 and len(jobs) > 4 * workers:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        pool = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=_traj_init,
+                                   initargs=(tracks, ridges, cfg))
+    _traj_init(tracks, ridges, cfg)
+    run = (lambda fn, js, n: pool.map(fn, js, chunksize=n)) if pool else (lambda fn, js, n: map(fn, js))
+    results, elev = [], None
+    try:
+        rough = []
+        for n, r in enumerate(run(_traj_coarse, jobs, 2), 1):
+            rough += r
+            if n % 20 == 0 or n == len(jobs):
+                say(0.6 * n / len(jobs), f"comparaison aux trajectoires ({n}/{len(jobs)})")
+        if len(ridges) > 1:                                    # classement commun avant d'affiner
+            pre = []
+            for n, r in enumerate(run(_traj_prescore, rough, 16), 1):
+                pre.append(r)
+                if n % 100 == 0 or n == len(rough):
+                    say(0.6 + 0.2 * n / len(rough), f"croisement des passages ({n}/{len(rough)})")
+            rough = pre
+        cands = sorted(rough)[: max_refine]
+        if elevation and a.ground_elev is None and not a.no_auto_elev and cands:
+            elev = fetch_elevations([r[1] for r in cands], [r[2] for r in cands])
+        cands = [(*r, float(elev[i]) if elev is not None else cfg["ground"]) for i, r in enumerate(cands)]
+        for n, r in enumerate(run(_traj_refine, cands, 2), 1):
+            if np.isfinite(r["score_hz"]) and any(k is not None for k in r["tracks"]):
+                results.append(r)
+            if n % 10 == 0 or n == len(cands):
+                say(0.8 + 0.2 * n / len(cands), f"affinage ({n}/{len(cands)})")
+    finally:
+        if pool:
+            pool.shutdown()
+    results.sort(key=lambda r: r["score_hz"])
+    if elev is not None and results:                           # la position a bouge : altitude relue, dernier affinage
+        e2 = fetch_elevations([r["lat"] for r in results[:10]], [r["lon"] for r in results[:10]])
+        if e2 is not None:
+            for i in range(len(e2)):
+                r = results[i]
+                if abs(e2[i] - r["ground"]) > 10:
+                    e0 = next(e for e, k in enumerate(r["tracks"]) if k is not None)
+                    results[i] = _traj_refine((0, r["lat"], r["lon"], r["offset"], e0, r["tracks"][e0], float(e2[i])))
+            results.sort(key=lambda r: r["score_hz"])
+    uniq = []
+    for r in results:                                          # plusieurs departs menent au meme lieu
+        if all(abs(r["offset"] - q["offset"]) > 60 or np.hypot(*to_enu(r["lat"], r["lon"], q["lat"], q["lon"])) > 500
+               for q in uniq):
+            uniq.append(r)
+    return uniq
+
+
+def cmd_trajectoire(a):
+    import time as _time
+    clock = _time.time()
+
+    def sayer(lo, hi, prefix=""):
+        def say(frac, txt):
+            if a.progress:
+                txt = prefix + txt
+                print(f"@@PROGRESS {lo + (hi - lo) * frac:.3f} {txt[0].upper() + txt[1:]}", flush=True)
+        return say
+
+    events = [json.load(open(p)) for p in a.passes]
+    c = speed_of_sound(a.temp_c)
+    if any("raie_t" not in ev for ev in events):
+        if not a.audio:
+            sys.exit("Ces passages n'ont pas de raie suivie : ajoute --audio, ou relance la detection.")
+        sayer(0, 1)(0.0, "suivi des raies")
+        x, sr = load_audio(a.audio, 4000)
+        white = whiten_spectrogram(*compute_spectrogram(x, sr, 1.0, 0.25, fmax=1400))
+        add_ridges([ev for ev in events if "raie_t" not in ev], white)
+    ridges = [ridge_of(ev) for ev in events]
+    for ev, p, (t, f) in zip(events, a.passes, ridges):
+        print(f"{os.path.splitext(os.path.basename(p))[0]} : raie de {t[0]:.0f} a {t[-1]:.0f} s, "
+              f"{f.max():.0f} a {f.min():.0f} Hz" + ("" if ev.get("raie_t") else " (points de l'ajustement)"))
+    t_start = parse_time(a.start)
+    dur = max(ev["duration_s"] for ev in events)
+    bbox = [float(v) for v in a.bbox.split(",")] if a.bbox else None
+    wide = (bbox[0] - 0.2, bbox[1] - 0.3, bbox[2] + 0.2, bbox[3] + 0.3) if bbox else None
+    t_lo, t_hi = min(t[0] for t, _ in ridges), max(t[-1] for t, _ in ridges)
+
+    def load(start):
+        trs = load_tracks(a.tracks, start - a.start_uncert + t_lo - 120, start + a.start_uncert + t_hi + 60, wide,
+                          "props" if a.props_only else None, a.geoid_n, max_alt=a.max_dist * 1.2)
+        return [tr for tr in trs if len(tr.t) > 3]
+
+    def config(start):
+        return dict(c=c, ground=float(a.ground_elev or 0.0), rmax=a.max_dist, step=1000.0, dt=4.0, bbox=bbox,
+                    uncert=float(round(a.start_uncert)), t_start=start, max_hz=4.5, cap=5.0)
+
+    shifts = [float(v) for v in a.decoys.split(",")] if a.decoys else []
+    part = 0.95 / (1 + 0.8 * len(shifts))
+    sayer(0, 1)(0.02, "lecture des traces")
+    tracks = load(t_start)
+    print(f"{len(tracks)} avions a comparer a {len(ridges)} raie(s), heure a ±{a.start_uncert / 60:.0f} min")
+    results = traj_search(tracks, ridges, config(t_start), a, sayer(0.03, 0.03 + part))
+    print(f"recherche : {len(results)} lieux ({_time.time() - clock:.0f} s)")
+
+    chance = []                                                # meilleur ecart obtenu a des heures impossibles
+    for n, sh in enumerate(shifts):
+        lo = 0.03 + part * (1 + 0.8 * n)
+        trs = load(t_start + sh)
+        r = traj_search(trs, ridges, config(t_start + sh), a, sayer(lo, lo + 0.8 * part, "test du hasard : "),
+                        elevation=False, max_refine=40) if trs else []
+        if r:
+            chance.append(r[0]["score_hz"])
+        print(f"test du hasard, heure decalee de {sh / 3600:+.1f} h : {len(trs)} avions, "
+              + (f"meilleur ecart {r[0]['score_hz']:.2f} Hz" if r else "aucun lieu"))
+
+    for r in results:
+        r["bb_z"], r["bb_n"], r["rank_score"] = 0.0, 0, r["score_hz"]
+        r["icaos"] = [tracks[k].icao for k in r["tracks"] if k is not None]
+    if a.audio and results:
+        top = results[: a.bb_top]
+        broadband_check(top, a, t_start, dur, c)
+        for r in top:
+            r["rank_score"] = r["score_hz"] - a.bb_weight * max(r["bb_z"] - 2.0, 0.0)   # z < 2 : du hasard
+        results.sort(key=lambda r: r["rank_score"])
+
+    def name(k):
+        return "?" if k is None else f"{tracks[k].icao}/{tracks[k].callsign or '?'}/{tracks[k].type or '?'}"
+
+    rows = [dict(rank_score=r["rank_score"], residual_hz=r["score_hz"], lat=r["lat"], lon=r["lon"],
+                 ground_elev_m=round(r["ground"], 1), broadband_z=round(r["bb_z"], 2), near_aircraft=r["bb_n"],
+                 start_utc=pd.Timestamp(t_start + r["offset"], unit="s", tz="UTC").isoformat(),
+                 aircraft=";".join(name(k) for k in r["tracks"]), unheard_closer="",
+                 ecarts=";".join(f"{v:.2f}" if np.isfinite(v) else "-" for v in r["levels"])) for r in results]
+    cols = ["rank_score", "residual_hz", "lat", "lon", "ground_elev_m", "broadband_z", "near_aircraft", "start_utc",
+            "aircraft", "unheard_closer", "ecarts"]
+    pd.DataFrame(rows, columns=cols).to_csv(a.output, index=False)
+    base = a.output.rsplit(".", 1)[0]
+    json.dump(dict(hasard_hz=chance, n_avions=len(tracks), duree_raies_s=[float(t[-1] - t[0]) for t, _ in ridges]),
+              open(base + "_hasard.json", "w"))
+    print(f"temps total : {_time.time() - clock:.0f} s")
+    print(f"\nTop {min(a.top, len(rows))} (ecart en Hz, plus bas = mieux) -> {a.output}")
+    for r in rows[: a.top]:
+        print(f"  {r['rank_score']:6.3f}  {r['lat']:.5f},{r['lon']:.5f}  sol={r['ground_elev_m']:.0f} m  "
+              f"debut={r['start_utc']}  {r['aircraft']}  [{r['ecarts']}]"
+              + (f"  [bruit z={r['broadband_z']:+.1f}, {r['near_aircraft']} avions]" if r["near_aircraft"] else ""))
+    if results:
+        best = results[0]
+        evs, ks, nums = [], [], []
+        for n, (ev, (t, f), k) in enumerate(zip(events, ridges, best["tracks"]), 1):
+            if k is None:
+                continue
+            tq = t_start + best["offset"] + t
+            x, y, z = (np.interp(tq, tracks[k].t, v) for v in tracks[k].enu(best["lat"], best["lon"], best["ground"]))
+            i = int(np.argmin(x ** 2 + y ** 2 + z ** 2))
+            evs.append(dict(ev, t=t.tolist(), f=f.tolist(), c_ms=c, t_cpa_emit_s=float(t[i])))
+            ks.append(k)
+            nums.append(n)
+        res = dict(best, tracks=ks)
+        plot_best(res, evs, tracks, t_start, a)
+        export_paths(res, evs, tracks, t_start, base + "_traces.json", half=300.0, nums=nums)
 
 
 # --------------------------------------------------------------------------- adsb.lol
@@ -1844,6 +2290,32 @@ def build_parser():
     q.add_argument("passes", nargs="+", help="fichiers JSON produits par 'fit' ou 'detect'")
     add_locate_args(q)
     q.set_defaults(fn=cmd_locate)
+
+    q = sp.add_parser("trajectoire", help="localisation par comparaison directe aux trajectoires (avions qui tournent)")
+    q.add_argument("passes", nargs="+", help="fichiers JSON produits par 'fit' ou 'detect'")
+    q.add_argument("--tracks", required=True)
+    q.add_argument("--start", required=True, help="debut estime de l'enregistrement (UTC ISO)")
+    q.add_argument("--start-uncert", type=float, default=600, help="incertitude sur le debut (s)")
+    q.add_argument("--audio", help="audio d'origine, si les passages n'ont pas encore de raie suivie")
+    q.add_argument("--bbox", help="lat1,lon1,lat2,lon2 pour limiter la zone")
+    q.add_argument("--props-only", action="store_true")
+    q.add_argument("--temp-c", type=float, default=15)
+    q.add_argument("--geoid-n", type=float, default=0.0)
+    q.add_argument("--ground-elev", type=float, default=None)
+    q.add_argument("--no-auto-elev", action="store_true")
+    q.add_argument("--max-dist", type=float, default=12000, help="distance max au sol entre le lieu et l'avion (m)")
+    q.add_argument("--max-refine", type=int, default=150, help="lieux affines")
+    q.add_argument("--workers", type=int, default=1)
+    q.add_argument("--top", type=int, default=10)
+    q.add_argument("--decoys", default="", help="decalages (s) d'heures impossibles, ex: -7200,7200 : meme recherche "
+                                                "la ou le lieu ne peut pas etre, pour mesurer ce que donne le hasard")
+    q.add_argument("--bb-top", type=int, default=40)
+    q.add_argument("--bb-radius", type=float, default=3500)
+    q.add_argument("--bb-weight", type=float, default=0.25)
+    q.add_argument("--bb-min", type=int, default=3)
+    q.add_argument("--progress", action="store_true", help="lignes @@PROGRESS pour l'interface")
+    q.add_argument("-o", "--output", default="candidates.csv")
+    q.set_defaults(fn=cmd_trajectoire)
 
     q = sp.add_parser("detect", help="detection automatique des passages")
     audio_opts(q)

@@ -5,3 +5,6 @@ address = "localhost"
 
 [browser]
 gatherUsageStats = false
+
+[theme]
+primaryColor = "#0b7fab"

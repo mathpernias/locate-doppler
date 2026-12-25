@@ -32,6 +32,7 @@ REGIONS = {
     "États-Unis continentaux": (24.0, -125.0, 50.0, -66.0),
     "Canada (sud) + États-Unis": (24.0, -130.0, 55.0, -52.0),
     "France": (41.0, -5.5, 51.5, 10.0),
+    "Belgique + Pays-Bas": (49.4, 2.5, 53.6, 7.3),
     "Europe de l'Ouest": (35.0, -11.0, 60.0, 20.0),
 }
 
@@ -713,6 +714,20 @@ def build_store(day, region, progress=None, extra_dirs=(), workers=None):
     return folder
 
 
+def decoy_shifts(center_ts, uncert, dur, days, n=2):
+    """Decalages (s) vers des heures ou l'enregistrement n'a pas pu avoir lieu, pour le test du hasard. On reste
+    dans les jours deja necessaires : ce test ne telecharge rien. Liste vide si l'heure est trop floue."""
+    day0 = dt.datetime.combine(days[0], dt.time(0), dt.timezone.utc).timestamp()
+    day1 = dt.datetime.combine(days[-1], dt.time(0), dt.timezone.utc).timestamp() + 86400
+    step = round(2 * uncert + dur + 120)              # aucune heure commune avec la vraie fenetre
+    out = []
+    for k in range(1, 25):
+        for sh in (-k * step, k * step):
+            if center_ts + sh - uncert - 120 >= day0 and center_ts + sh + uncert + dur + 60 <= day1:
+                out.append(sh)
+    return out[:n]
+
+
 def build_tracks_fast(t0, t1, box, progress=None, extra_dirs=(), workers=None):
     """Prepare la lecture des traces : convertit au besoin les jours (une fois par grande region) et
     renvoie une liste (.lst) des seuls fichiers horaires qui couvrent [t0, t1]."""
@@ -865,7 +880,7 @@ def detect(audio, job_dir, temp_c=15, workers=1):
     return passes, os.path.join(outdir, "detections.png")
 
 
-def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
+def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None, white=None):
     """Passage designe a la main (fenetre temps/frequence) : suivi de crete, ajustement, puis
     re-suivi dans un couloir etroit autour de la courbe ajustee (evite les bourdonnements)."""
     c = D.speed_of_sound(temp_c)
@@ -892,6 +907,9 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
              c_ms=c, temp_c=temp_c, duration_s=dur, n_points=int(g.sum()), quality=float(g.sum() / (rms + 0.3)),
              contrast_db=float("nan"), manuel=True, t=tt[g].tolist(), f=ff[g].tolist())
     r["v_plage_kt"] = D.speed_range_kt(r)
+    if white is None:
+        white = D.whiten_spectrogram(*D.compute_spectrogram(x, sr, 1.0, 0.25, fmax=1400))
+    D.add_ridges([r], white)
     outdir = os.path.join(job_dir, "passages")
     os.makedirs(outdir, exist_ok=True)
     name = name or f"manuel_{int(tmin)}_{int(tmax)}"
@@ -945,6 +963,99 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
     return res, out.replace(".csv", "_best.png")
 
 
+def locate_trajectory(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
+                      max_refine=150, box=None, workers=1, decoys=(), auto_elev=True, progress=None):
+    """Compare la raie entiere de chaque passage aux trajectoires ADS-B (voir doppler_locate.py trajectoire).
+    Renvoie (candidats, image des courbes, ecarts obtenus par hasard)."""
+    out = os.path.join(job_dir, "candidats.csv")
+    base = out[:-4]
+    for f in (out, base + "_best.png", base + "_traces.json", base + "_hasard.json"):
+        if os.path.exists(f):                          # ne jamais montrer l'image d'un calcul precedent
+            os.remove(f)
+    args = ["trajectoire", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
+            "--start-uncert", uncert_s, "--temp-c", temp_c, "--max-refine", max_refine, "--workers", workers,
+            "--progress", "-o", out]
+    if box:
+        args.append("--bbox=" + ",".join(str(v) for v in box))
+    if decoys:
+        args.append("--decoys=" + ",".join(str(v) for v in decoys))
+    if props_only:
+        args.append("--props-only")
+    if not auto_elev:
+        args.append("--no-auto-elev")
+    run_isolated("doppler_locate.py", args, progress)
+    res = pd.read_csv(out, keep_default_na=False) if os.path.exists(out) else pd.DataFrame()
+    chance = json.load(open(base + "_hasard.json"))["hasard_hz"] if os.path.exists(base + "_hasard.json") else []
+    return res, base + "_best.png", chance
+
+
+def distance_km(lat1, lon1, lat2, lon2):
+    return float(np.hypot((lat1 - lat2) * 111.2, (lon1 - lon2) * 111.2 * np.cos(np.radians(lat1))))
+
+
+def distinct_places(res, min_km=2.0, n=8):
+    """Lieux vraiment differents (a plus de min_km les uns des autres), du meilleur au moins bon."""
+    out = []
+    for _, r in res.iterrows():
+        if all(distance_km(r.lat, r.lon, q.lat, q.lon) > min_km for q in out):
+            out.append(r)
+        if len(out) == n:
+            break
+    return out
+
+
+def confidence(res, chance=(), n_passes=2, method="trajectoire"):
+    """Niveau de confiance (« elevee », « moyenne », « faible ») et raisons, en phrases pour l'utilisateur.
+
+    Methode par trajectoire : on compare l'ecart obtenu a celui que donne le hasard (meme recherche a des heures
+    impossibles). Mesures sur deux enregistrements au lieu connu : 0,2 a 0,4 fois le hasard quand le lieu est bon et
+    la courbe parlante, environ 0,8 pour des courbes droites (bon lieu aussi) ; 0,88 a 1,2 quand le bon avion est
+    retire des donnees. D'ou 0,6 (elevee) et 0,8 (moyenne). Deux enregistrements seulement : a revoir avec d'autres."""
+    best = res.iloc[0]
+    places = distinct_places(res)
+    other = places[1] if len(places) > 1 else None
+    margin = float(other.rank_score - best.rank_score) if other is not None else float("inf")
+    hz = float(best.residual_hz)
+    noise_ok = float(best.get("near_aircraft", 0) or 0) >= 8 and float(best.get("broadband_z", 0) or 0) >= 3
+    why = []
+    if method != "trajectoire":
+        level = "élevée" if hz < 1.0 and margin > 0.3 else "moyenne" if hz < 1.5 and margin > 0.1 else "faible"
+        if n_passes == 1 and level != "faible":
+            level = "moyenne" if level == "élevée" else "faible"
+            why.append("un seul passage : un lieu en miroir, de l'autre côté de la route de l'avion, reste possible")
+        if hz >= 1.5:
+            why.append(f"les courbes collent mal ({hz:.1f} Hz ; un bon accord est sous 1 Hz) : l'avion entendu n'est "
+                       "peut-être pas dans les données")
+    else:
+        ratio = hz / max(min(chance), 1e-6) if chance else None
+        if ratio is None:
+            level = "moyenne" if hz < 1.0 and margin > 0.3 else "faible"
+            why.append("test du hasard impossible (heure trop floue ou traces externes) : la confiance est limitée")
+        elif ratio <= 0.6 and margin >= 0.3:
+            level = "élevée"
+            why.append(f"l'accord est {1 / max(ratio, 0.01):.1f} fois meilleur que ce que donne le hasard")
+        elif ratio <= 0.8 and margin >= 0.3 and noise_ok:
+            level = "élevée"
+            why.append("l'accord est meilleur que le hasard, et le bruit des autres avions proches le confirme")
+        elif (ratio <= 0.8 and margin >= 0.03) or (noise_ok and margin >= 0.3):
+            level = "moyenne"
+            why.append("l'accord est un peu meilleur que ce que donne le hasard" if ratio <= 0.8 else
+                       "le hasard donne un accord aussi bon, mais le bruit des autres avions proches va dans ce sens")
+        else:
+            level = "faible"
+            why.append("à des heures où l'enregistrement n'a pas pu avoir lieu, on trouve un accord aussi bon : "
+                       "ce lieu peut être un hasard. Ajoute un passage, ou réduis l'incertitude sur l'heure")
+        if hz >= 2.0 and level != "faible":
+            level = "faible"
+            why.append(f"les courbes collent mal ({hz:.1f} Hz) : retire les passages douteux")
+    if other is None:
+        why.append("aucun autre lieu possible trouvé")
+    else:
+        why.append(f"le deuxième lieu possible est à {distance_km(best.lat, best.lon, other.lat, other.lon):.0f} km "
+                   f"({other.residual_hz:.2f} Hz, contre {hz:.2f} Hz ici)")
+    return level, why
+
+
 def check_point(pass_files, tracks_csv, lat, lon, start_utc, uncert_s, job_dir, temp_c=15):
     """Diagnostic sur une position connue (voir doppler_locate.py check)."""
     out = os.path.join(job_dir, "verification.json")
@@ -976,17 +1087,20 @@ def read_clip(audio, t0, t1, sr=16000):
 
 def clip_wav(audio, t0, t1, passe=None, harmonics=(1, 2, 3), width=0.03):
     """WAV (octets) d'un extrait. Avec `passe`, ne garde que la raie de l'avion et ses harmoniques en
-    suivant la courbe Doppler ajustee (masque temps-frequence), puis amplifie : on entend l'avion."""
+    suivant la raie suivie, sinon la courbe Doppler ajustee (masque temps-frequence), puis amplifie : on entend l'avion."""
     from scipy import signal
     from scipy.io import wavfile
     x, sr = read_clip(audio, t0, t1)
     if len(x) == 0:
         return b""
     if passe is not None:
-        nper, hop = 4096, 512
-        f, tt, Z = signal.stft(x, sr, nperseg=nper, noverlap=nper - hop)
-        fm = D.doppler_model(tt + t0, passe["f0_hz"], passe["v_ms"], passe["d_slant_m"],
-                             passe["t_cpa_emit_s"], passe["c_ms"])
+        nper, hop = 4096, 1024                         # simple precision : 4 min d'extrait tiennent en ~200 Mo
+        f, tt, Z = signal.stft(x.astype(np.float32), sr, nperseg=nper, noverlap=nper - hop)
+        if passe.get("raie_t"):                        # raie suivie, virages compris ; prolongee a plat aux bouts
+            fm = np.interp(tt + t0, passe["raie_t"], passe["raie_f"])
+        else:
+            fm = D.doppler_model(tt + t0, passe["f0_hz"], passe["v_ms"], passe["d_slant_m"],
+                                 passe["t_cpa_emit_s"], passe["c_ms"])
         mask = np.zeros(Z.shape, dtype=bool)
         for h in harmonics:
             mask |= np.abs(f[:, None] - h * fm[None, :]) <= width * h * fm[None, :] + 2.0
@@ -1004,8 +1118,9 @@ def clip_wav(audio, t0, t1, passe=None, harmonics=(1, 2, 3), width=0.03):
     return buf.getvalue()
 
 
-def pass_window(r, dur, margin=15.0, max_len=240.0):
-    t0, t1 = float(min(r["t"])) - margin, float(max(r["t"])) + margin
+def pass_window(r, dur, margin=5.0, max_len=300.0):
+    t = r["raie_t"] if r.get("raie_t") else r["t"]
+    t0, t1 = float(min(t)) - margin, float(max(t)) + margin
     if t1 - t0 > max_len:
         mid = r["t_cpa_rx_s"]
         t0, t1 = mid - max_len / 2, mid + max_len / 2
@@ -1039,26 +1154,38 @@ def _draw(ax, spec, t0, t1, fmin, fmax, passes, vmax=None, fontsize=9):
     fi = (f >= fmin) & (f <= fmax)
     ti = (t >= t0) & (t <= t1)
     img = L[np.ix_(fi, ti)].astype(np.float32)
+    k = img.shape[1] // 1500                                  # inutile de dessiner plus fin que l'ecran (memoire)
+    if k > 1:
+        img = img[:, : img.shape[1] // k * k].reshape(img.shape[0], -1, k).max(2)
+    k = img.shape[0] // 700
+    if k > 1:
+        img = img[: img.shape[0] // k * k].reshape(-1, k, img.shape[1]).max(1)
     if vmax is None:
         vmax = float(np.percentile(img, 99.5)) if img.size else 10
     if img.size:
         ax.imshow(img, origin="lower", aspect="auto", cmap="magma", vmin=0, vmax=vmax,
                   extent=[t[ti][0], t[ti][-1], f[fi][0], f[fi][-1]], interpolation="nearest")
     for p in passes:
-        if p["tmax"] < t0 or p["tmin"] > t1:
+        raie = p.get("raie")                                  # raie suivie (virages compris), sinon modele droit
+        lo, hi = (raie[0][0], raie[0][-1]) if raie else (p["tmin"], p["tmax"])
+        if hi < t0 or lo > t1:
             continue
-        tm = np.linspace(max(p["tmin"], t0), min(p["tmax"], t1), 300)
-        fm = D.doppler_model(tm, p["f0"], p["v"], p["d"], p["tc"], p["c"])
-        if not p["used"] and not p.get("plausible", True):   # passage douteux : trait discret, sans etiquette
-            ax.plot(tm, fm, ":", color="#9e9e9e", lw=0.6, alpha=0.6)
+        doubtful = not p["used"] and not p.get("plausible", True)
+        tm = np.linspace(max(lo, t0), min(hi, t1), 300)
+        curve = (lambda q: np.interp(q, raie[0], raie[1])) if raie else (
+            lambda q: D.doppler_model(q, p["f0"], p["v"], p["d"], p["tc"], p["c"]))
+        fm = curve(tm)
+        if doubtful:                                          # passage douteux : trait discret, sans etiquette
+            ax.plot(tm, fm, ":", color="#9e9e9e", lw=0.7, alpha=0.7)
             continue
-        col = "#00e5ff" if p["used"] else "#e0e0e0"
-        ax.plot(tm, fm, "--", color=col, lw=1.6 if p["used"] else 1.0)
-        tx = min(max(p["tcpa"], t0), t1)
-        fy = float(D.doppler_model(np.array([tx]), p["f0"], p["v"], p["d"], p["tc"], p["c"])[0])
-        if fmin < fy * 1.06 < fmax:
-            ax.text(tx, fy * 1.06, p["label"], color="black", fontsize=fontsize, fontweight="bold",
-                    ha="center", va="bottom", bbox=dict(boxstyle="round,pad=0.15", fc=col, ec="none"))
+        col = "#4dd0e1" if p["used"] else "#e0e0e0"
+        off = 0.02 * (fmax - fmin)                            # decalee vers le haut pour laisser voir la raie
+        ax.plot(tm, fm + off, "-", color=col, lw=1.8 if p["used"] else 1.0, alpha=0.95)
+        tx = min(max(p["tcpa"], max(lo, t0)), min(hi, t1))
+        fy = float(curve(np.array([tx]))[0]) + 2.2 * off
+        if fmin < fy < fmax * 0.95:
+            ax.text(tx, fy, p["label"], color="black", fontsize=fontsize, fontweight="bold",
+                    ha="center", va="bottom", bbox=dict(boxstyle="round,pad=0.2", fc=col, ec="none"))
     ax.set_xlim(t0, t1)
     ax.set_ylim(fmin, fmax)
     ax.xaxis.set_major_formatter(FuncFormatter(_mmss))
@@ -1072,7 +1199,8 @@ def fig_overview(spec, passes, row_s=600, fmin=30, fmax=450):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     dur = spec["dur"]
-    rows = max(1, int(np.ceil(dur / row_s - 0.01)))   # 60 min 0,3 s -> 6 lignes, pas 7
+    rows = max(1, int(np.ceil((dur - 120) / row_s)))  # un reste de moins de 2 min allonge les lignes
+    row_s = max(row_s, dur / rows)
     fig, axs = plt.subplots(rows, 1, figsize=(14, 1.9 * rows + 0.5), squeeze=False)
     f = spec["f"]
     sub = spec["L"][(f >= fmin) & (f <= fmax), ::8].astype(np.float32)
@@ -1101,7 +1229,8 @@ def passes_for_plot(passes, name_fn):
         out.append(dict(label=pass_label(name_fn(r)), used=bool(r.get("utiliser")),
                         plausible=bool(r.get("plausible", True)), f0=r["f0_hz"], v=r["v_ms"],
                         d=r["d_slant_m"], tc=r["t_cpa_emit_s"], c=r["c_ms"], tcpa=r["t_cpa_rx_s"],
-                        tmin=float(min(r["t"])), tmax=float(max(r["t"]))))
+                        tmin=float(min(r["t"])), tmax=float(max(r["t"])),
+                        raie=[r["raie_t"], r["raie_f"]] if r.get("raie_t") else None))
     return out
 
 

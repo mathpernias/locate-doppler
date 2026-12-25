@@ -2,7 +2,7 @@ numpy
 scipy
 pandas
 matplotlib
-streamlit>=1.40
+streamlit>=1.50
 imageio-ffmpeg
 tzdata
 certifi
