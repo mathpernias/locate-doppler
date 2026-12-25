@@ -16,5 +16,5 @@ Fichier audio, lien vidéo et ses métadonnées, archives adsb.lol, CSV externe,
 
 ## Hors périmètre
 Choisir un fichier local par son chemin est une fonction, pas une faille : l'utilisateur est chez lui.
-Cela suppose que l'app n'est **pas exposée au réseau**. Or `.streamlit/config.toml` ne fixe pas `server.address` :
-Streamlit écoute alors sur toutes les interfaces. Ajouter `address = "localhost"` ferme cet accès.
+Cela suppose que l'app n'est **pas exposée au réseau** : `.streamlit/config.toml` fixe `server.address = "localhost"`.
+Ne pas retirer ce réglage.

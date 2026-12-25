@@ -807,16 +807,32 @@ def plausibility(r):
     return True, ""
 
 
+def speed_spread(r):
+    """Rapport max/min de la plage de vitesses compatibles (1 = vitesse bien determinee)."""
+    if "v_plage_kt" not in r:
+        r["v_plage_kt"] = D.speed_range_kt(r)
+    pl = r.get("v_plage_kt")
+    return pl[1] / max(pl[0], 1) if pl else 1.0
+
+
+AMBIGU = 1.5     # au-dela, vitesse et distance se compensent : la courbe ne suffit pas a les separer
+
+
 def annotate_passes(passes, n_auto=2, min_gap=120):
     """Marque vraisemblance et doublons, puis choisit automatiquement n_auto passages credibles,
-    distincts et espaces d'au moins min_gap secondes."""
+    distincts et espaces d'au moins min_gap secondes. Les passages a vitesse mal determinee restent
+    utilisables mais passent apres les autres dans le choix automatique."""
     for r in passes:
         ok, why = plausibility(r)
         if r.get("manuel"):     # choisi par l'utilisateur : on previent sans l'exclure
             r["plausible"], r["raison"] = True, ("⚠ " + why) if not ok else ""
         else:
             r["plausible"], r["raison"] = ok, why
-    good = sorted([r for r in passes if r["plausible"]], key=lambda r: -r.get("quality", 0))
+        if r["plausible"] and not r["raison"] and speed_spread(r) > AMBIGU:
+            lo, hi = r["v_plage_kt"]
+            r["raison"] = f"⚠ vitesse mal déterminée ({lo}–{hi} kt)"
+    good = sorted([r for r in passes if r["plausible"]],
+                  key=lambda r: (speed_spread(r) > AMBIGU, -r.get("quality", 0)))
     kept = []
     for r in good:
         twin = next((k for k in kept if abs(k["t_cpa_rx_s"] - r["t_cpa_rx_s"]) < 30), None)
@@ -875,6 +891,7 @@ def manual_pass(audio, job_dir, tmin, tmax, fmin, fmax, temp_c=15, name=None):
     r = dict(f0_hz=f0, v_ms=v, v_kt=v / D.KT, d_slant_m=d, t_cpa_emit_s=tc, t_cpa_rx_s=tc + d / c, rms_hz=rms,
              c_ms=c, temp_c=temp_c, duration_s=dur, n_points=int(g.sum()), quality=float(g.sum() / (rms + 0.3)),
              contrast_db=float("nan"), manuel=True, t=tt[g].tolist(), f=ff[g].tolist())
+    r["v_plage_kt"] = D.speed_range_kt(r)
     outdir = os.path.join(job_dir, "passages")
     os.makedirs(outdir, exist_ok=True)
     name = name or f"manuel_{int(tmin)}_{int(tmax)}"

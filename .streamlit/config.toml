@@ -1,5 +1,7 @@
 [server]
 maxUploadSize = 2000
+# l'app lit des fichiers locaux par leur chemin : elle ne doit pas etre joignable depuis le reseau
+address = "localhost"
 
 [browser]
 gatherUsageStats = false

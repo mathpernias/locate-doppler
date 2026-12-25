@@ -450,6 +450,8 @@ if S.passes:
         "utilisé": "✔" if r.get("utiliser") else "",
         "moment": P._mmss(r["t_cpa_rx_s"]),
         "vitesse (kt)": round(r["v_kt"]),
+        "vitesse possible (kt)": (lambda pl: f"{pl[0]}–{pl[1]}" if pl else "?")(
+            r.get("v_plage_kt") if "v_plage_kt" in r else (P.speed_spread(r) and r.get("v_plage_kt"))),
         "distance min (m)": round(r["d_slant_m"]),
         "résidu (Hz)": round(r["rms_hz"], 2),
         "contraste (dB)": None if pd.isna(r.get("contrast_db")) else round(r["contrast_db"], 1),
@@ -457,6 +459,9 @@ if S.passes:
         "crédible": "✓" if r.get("plausible", True) and not r.get("raison") else (r.get("raison") or "✓"),
     } for r in S.passes])
     st.dataframe(tab, hide_index=True, use_container_width=True)
+    st.caption("« Vitesse possible » : vitesses pour lesquelles la courbe colle encore. Une plage large (⚠) veut dire "
+               "que vitesse et distance se compensent : la localisation teste alors chaque avion à sa vraie vitesse, "
+               "mais un tel passage départage mal les lieux.")
     chosen = st.multiselect("Passages utilisés pour la localisation",
                             sorted(labels, key=lambda k: labels[k]["t_cpa_rx_s"]),
                             default=[k for k, r in labels.items() if r.get("utiliser")],
@@ -725,7 +730,8 @@ if st.toggle("🎯 Vérifier une position connue (diagnostic)", key="w_check_ope
                            "pour deux passages »")
             for p, r in zip(chk["passes"], tops):
                 too_high = r.get("hauteur_m", 0) > p["d_m"] * (1 + dist_tol)
-                if abs(r.get("ecart_vitesse", 0)) > speed_tol or too_high or r.get("ecart_position_m", 0) > 2500:
+                hors_vitesse = abs(r.get("ecart_vitesse", 0)) > speed_tol and not r.get("dans_profil", False)
+                if hors_vitesse or too_high or r.get("ecart_position_m", 0) > 2500:
                     why.append(f"{p.get('nom', 'P' + str(p['passage']))} : l'avion {r['indicatif'] or r['icao']} passait à {r['vitesse_kt']} kt "
                                f"et {r['distance_m']} m, mais la courbe a été mesurée à {p['v_kt']} kt et {p['d_m']} m "
                                "(hors tolérances) : choisis « Tolérances : larges » ou refais ce passage au zoom")

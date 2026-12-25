@@ -61,6 +61,22 @@ def speed_of_sound(temp_c):
     return 331.3 * math.sqrt(1.0 + temp_c / 273.15)
 
 
+LAPSE_K_PER_M = 0.0065     # gradient thermique de l'atmosphere standard : -6,5 °C par km
+
+
+def ground_temp(c_ground):
+    """Temperature au sol (°C) correspondant a la vitesse du son c_ground (inverse de speed_of_sound)."""
+    return ((c_ground / 331.3) ** 2 - 1.0) * 273.15
+
+
+def path_sound_speed(c_ground, h):
+    """Vitesse du son moyenne sur le trajet sol -> avion a la hauteur h (m). Le son d'un avion a 5 km traverse
+    un air ~16 °C plus froid en moyenne qu'au sol : c y est ~3 % plus faible. L'ignorer fait surestimer la
+    vitesse ajustee (275 kt au lieu de 266 pour le PC-12 d'Oyster Bay a 5,5 km) et fausse les delais."""
+    t_mean = ground_temp(c_ground) - LAPSE_K_PER_M * np.maximum(h, 0.0) / 2.0
+    return 331.3 * np.sqrt(np.maximum(1.0 + t_mean / 273.15, 0.5))
+
+
 def parse_time(s):
     ts = pd.Timestamp(s)
     if ts.tzinfo is None:
@@ -268,6 +284,64 @@ def fit_pass(t, f, c, p_init=None):
     return p, float(np.sqrt(np.mean(res ** 2)))
 
 
+def speed_profile(t, f, c, p, n=31, lo=0.5, hi=2.0):
+    """Profil de l'ajustement en vitesse : pour chaque vitesse fixee (de 0,5 a 2 fois la vitesse ajustee),
+    meilleurs f0, distance et instant, et l'ecart obtenu. Une courbe courte ou bruitee laisse une large plage
+    de vitesses compatibles ; la recherche teste alors chaque avion a SA vitesse, avec la distance qui va avec.
+    Renvoie un dict de tableaux v, f0, d, tc, rms et le seuil d'ecart acceptable."""
+    t, f = np.asarray(t, float), np.asarray(f, float)
+    f0, v0, d0, tc0 = (float(q) for q in p)
+    vs = np.unique(np.clip(np.append(v0 * np.geomspace(lo, hi, n), v0), 20.0, 330.0))
+    i0 = int(np.argmin(np.abs(vs - v0)))
+    out = np.full((len(vs), 4), np.nan)
+    lb = np.array([0.5 * f0, 30.0, t.min() - 900])
+    ub = np.array([2.0 * f0, 40000.0, t.max() + 900])
+
+    def fit_at(v, s):
+        s = np.clip(s, lb + 1e-6, ub - 1e-6)
+        r = optimize.least_squares(lambda q: doppler_model(t, q[0], v, q[1], q[2], c) - f, s, bounds=(lb, ub),
+                                   loss="soft_l1", f_scale=0.5)
+        return r.x, float(np.sqrt(np.mean((doppler_model(t, r.x[0], v, r.x[1], r.x[2], c) - f) ** 2)))
+
+    for idx in (range(i0, len(vs)), range(i0 - 1, -1, -1)):      # par continuation depuis l'ajustement
+        prev_v, prev = v0, np.array([f0, d0, tc0])
+        for i in idx:
+            v = vs[i]
+            x, rms = min((fit_at(v, s) for s in (prev, np.array([prev[0], prev[1] * v / prev_v, prev[2]]))),
+                         key=lambda z: z[1])
+            out[i] = [rms, *x]
+            prev_v, prev = v, x
+    rmin = float(np.nanmin(out[:, 0]))
+    return dict(v=vs, rms=out[:, 0], f0=out[:, 1], d=out[:, 2], tc=out[:, 3],
+                seuil=rmin + max(0.3, 0.35 * rmin), pas=(hi / lo) ** (1.0 / (n - 1)))
+
+
+def profile_range(prof):
+    """Plage de vitesses (m/s) dont l'ecart reste sous le seuil."""
+    ok = prof["rms"] <= prof["seuil"]
+    if not ok.any():
+        return np.nan, np.nan
+    half = np.sqrt(prof.get("pas", 1.0))          # entre deux points de la grille, on ne sait pas : demi-pas
+    return float(prof["v"][ok].min() / half), float(prof["v"][ok].max() * half)
+
+
+def speed_range_kt(r):
+    """Plage de vitesses (kt) compatibles avec la courbe d'un passage (dict de passage)."""
+    try:
+        lo, hi = profile_range(ev_profile(dict(r, c_ms=r.get("c_ms") or speed_of_sound(r.get("temp_c", 15)))))
+    except Exception:  # noqa: BLE001
+        return None
+    return [round(lo / KT), round(hi / KT)] if np.isfinite(lo) else None
+
+
+def ev_profile(ev):
+    """Profil d'un passage (calcule une fois et garde en memoire)."""
+    if "_prof" not in ev:
+        p = (ev["f0_hz"], ev["v_ms"], ev["d_slant_m"], ev["t_cpa_emit_s"])
+        ev["_prof"] = speed_profile(ev["t"], ev["f"], ev["c_ms"], p)
+    return ev["_prof"]
+
+
 def cmd_fit(a):
     c = speed_of_sound(a.temp_c)
     df = pd.read_csv(a.ridge)
@@ -288,6 +362,7 @@ def cmd_fit(a):
                t_cpa_rx_s=tc + d / c, rms_hz=rms, c_ms=c, temp_c=a.temp_c,
                duration_s=meta.get("duration", float(t.max())),
                t=t.tolist(), f=f.tolist())
+    out["v_plage_kt"] = speed_range_kt(out)
     json.dump(out, open(a.output, "w"), indent=1)
     print(f"f0={f0:.2f} Hz  vitesse={v:.1f} m/s ({v/KT:.0f} kt)  distance min={d:.0f} m  "
           f"CPA recu a t={tc + d/c:.1f} s  residu={rms:.2f} Hz  -> {a.output}")
@@ -569,6 +644,7 @@ def cmd_detect(a):
         if r["contrast_db"] < a.min_contrast:
             continue
         r["energy_score"] = float(score)
+        r["v_plage_kt"] = speed_range_kt(r)
         # un vrai avion a helice donne une raie nette (fort contraste) bien decrite par le modele
         r["quality"] = r["contrast_db"] - 3.0 * rms
         kept.append(r)
@@ -856,13 +932,16 @@ def predict_rms(ev, tr, Ox, Oy, t_abs, lat0, lon0, ground, c, max_pts=80):
     Ox, Oy = Ox[:, None], Oy[:, None]             # (N,1)
     ip = lambda tt, y: np.interp(tt, tr.t, y)
     te = np.broadcast_to(tq, (Ox.shape[0], len(t))).copy()
-    for _ in range(8):
+    ce = c
+    for it in range(8):
         dx, dy, dz = Ox - ip(te, px), Oy - ip(te, py), -ip(te, pz)
-        te = tq - np.sqrt(dx * dx + dy * dy + dz * dz) / c
+        if it == 0:         # la hauteur varie peu pendant le trajet du son : calculee une fois
+            ce = path_sound_speed(c, -dz)
+        te = tq - np.sqrt(dx * dx + dy * dy + dz * dz) / ce
     dx, dy, dz = Ox - ip(te, px), Oy - ip(te, py), -ip(te, pz)
     r = np.sqrt(dx * dx + dy * dy + dz * dz)
     vr = (ip(te, vx_t) * dx + ip(te, vy_t) * dy + ip(te, tr.vz) * dz) / r  # >0 : s'approche
-    g = c / (c - vr)
+    g = ce / (ce - vr)
     f0 = (g * f).sum(1) / (g * g).sum(1)
     rms = np.sqrt(np.mean((f[None, :] - f0[:, None] * g) ** 2, axis=1))
     ok = tr.valid(te).mean(axis=1) > 0.8
@@ -1024,26 +1103,58 @@ def fetch_elevations(lats, lons):
 def event_candidates(ev, tracks, t_start, a):
     """Pour chaque avion et chaque instant ou sa vitesse colle au passage, les 2 points du sol
     (de part et d'autre de sa route) a la bonne distance, avec l'heure de debut correspondante."""
-    d, v, tce = ev["d_slant_m"], ev["v_ms"], ev["t_cpa_emit_s"]
-    lo_t, hi_t = t_start - a.start_uncert + tce, t_start + a.start_uncert + tce
+    c, d, v, tce = ev["c_ms"], ev["d_slant_m"], ev["v_ms"], ev["t_cpa_emit_s"]
+    prof = ev_profile(ev) if getattr(a, "use_profile", True) else None
+    if prof is not None:
+        okp = prof["rms"] <= prof["seuil"]
+        pv, pd_, ptc = prof["v"][okp], prof["d"][okp], prof["tc"][okp]
+        v_lo = min(v * (1 - a.speed_tol), pv.min() if okp.any() else v)
+        v_hi = max(v * (1 + a.speed_tol), pv.max() if okp.any() else v)
+        tc_lo, tc_hi = min(tce, *(ptc if okp.any() else [tce])), max(tce, *(ptc if okp.any() else [tce]))
+    else:
+        okp = np.zeros(0, bool)
+        v_lo, v_hi, tc_lo, tc_hi = v * (1 - a.speed_tol), v * (1 + a.speed_tol), tce, tce
+    # fenetre elargie au profil, par multiples du pas : la grille reste ancree sur l'instant ajuste
+    ext_lo = np.ceil(max(tce - tc_lo, 0.0) / a.offset_step) * a.offset_step
+    ext_hi = np.ceil(max(tc_hi - tce, 0.0) / a.offset_step) * a.offset_step
+    lo_t, hi_t = t_start - a.start_uncert + tce - ext_lo, t_start + a.start_uncert + tce + ext_hi
     g0 = a.ground_elev or 0.0
     out = {"lat": [], "lon": [], "off": [], "k": []}
     for k, tr in enumerate(tracks):
         t0, t1 = max(tr.t[0], lo_t), min(tr.t[-1], hi_t)
-        if t1 < t0 or not np.any(np.abs(tr.gs - v) < a.speed_tol * v):
+        # vitesse « apparente » : celle que l'ajustement (a c du sol) donnerait pour cet avion
+        if t1 < t0 or not np.any((tr.gs * 1.06 > v_lo) & (tr.gs * 0.94 < v_hi)):
             continue
         te = np.arange(t0, t1 + a.offset_step / 2, a.offset_step)
         lat, lon, alt, gs, trk = tr.state(te)
         h = alt - g0
-        m = tr.valid(te) & (np.abs(gs - v) < a.speed_tol * v) & (h < d * (1 + a.dist_tol)) & (h > -50)
+        ce = path_sound_speed(c, h)
+        v_app = gs * c / ce
+        near_fit = np.abs(v_app - v) < a.speed_tol * v              # regle d'origine
+        d_app = np.full(len(te), d)
+        tc_use = np.full(len(te), tce)
+        if okp.any():                                                # avion compatible avec le profil
+            # le profil ne fait qu'AJOUTER les avions que la regle d'origine rejette (vitesse mal ajustee) ;
+            # ceux qu'elle accepte gardent exactement les hypotheses d'avant
+            in_prof = (v_app >= pv.min()) & (v_app <= pv.max()) & ~near_fit
+            d_app = np.where(in_prof, np.interp(v_app, pv, pd_), d_app)
+            tc_use = np.where(in_prof, np.interp(v_app, pv, ptc), tc_use)
+        else:
+            in_prof = np.zeros(len(te), bool)
+        d_true = d_app * ce / c                                     # distance reelle (le fit l'a vue a c du sol)
+        m = tr.valid(te) & (near_fit | in_prof) & (h < d_true * (1 + a.dist_tol)) & (h > -50)
+        # l'instant de passage depend de la vitesse : on ne garde que les echantillons ou l'avion est au plus pres
+        m &= (te >= t_start - a.start_uncert + tc_use) & (te <= t_start + a.start_uncert + tc_use)
         if not m.any():
             continue
-        s = np.sqrt(np.maximum(d * d - h[m] ** 2, 0.0))
+        s = np.sqrt(np.maximum(d_true[m] ** 2 - h[m] ** 2, 0.0))
         for side in (90.0, -90.0):
             b = np.radians(trk[m] + side)
             out["lat"].append(lat[m] + np.degrees(s * np.cos(b) / R_EARTH))
             out["lon"].append(lon[m] + np.degrees(s * np.sin(b) / (R_EARTH * np.cos(np.radians(lat[m])))))
-            out["off"].append(te[m] - tce - t_start)
+            off = te[m] - tc_use[m] - t_start
+            # meme grille que la regle d'origine (pas de offset_step) : l'affinage avance par pas de 1 s
+            out["off"].append(np.where(in_prof[m], np.round(off / a.offset_step) * a.offset_step, off))
             out["k"].append(np.full(int(m.sum()), k))
     return {key: (np.concatenate(v_) if v_ else np.array([])) for key, v_ in out.items()}
 
@@ -1195,6 +1306,7 @@ def cmd_check(a):
         out["offset_s"] = float(offs[best[1]])
         out["start_utc"] = str(pd.Timestamp(t_start + offs[best[1]], unit="s", tz="UTC"))
     for n, (ev, m, path) in enumerate(zip(events, M, a.passes), 1):
+        lo_p, hi_p = profile_range(ev_profile(ev))
         bests = m.min(axis=1) if len(m) else np.array([])
         rows = []
         for k in np.argsort(bests)[:5]:
@@ -1211,7 +1323,10 @@ def cmd_check(a):
                              ecart_hz=round(float(bests[k]), 2), decalage_s=float(offs[j]),
                              utilise=bool(best[2] and best[2][n - 1] == k),
                              vitesse_kt=round(float(gs[0]) * 1.944), distance_m=round(slant),
-                             ecart_vitesse=round(float(gs[0] / ev["v_ms"] - 1), 3),
+                             # vitesse « apparente » (a c du sol, comme l'ajustement) comparee a la mesure
+                             ecart_vitesse=round(float(gs[0] * c / path_sound_speed(c, alt[0] - ground) / ev["v_ms"]
+                                                       - 1), 3),
+                             dans_profil=bool(lo_p <= gs[0] * c / path_sound_speed(c, alt[0] - ground) <= hi_p),
                              # la recherche place le point a sqrt(d^2-h^2) de la route : erreur de position induite
                              ecart_position_m=round(abs(float(np.sqrt(max(ev["d_slant_m"] ** 2 - (alt[0] - ground) ** 2,
                                                                           0.0))) - float(np.hypot(x[0], y[0])))),
@@ -1593,14 +1708,15 @@ def cmd_demo(a):
                          geo_ft, round(v / KT, 1), hdg))
         if f0 > 0:
             tr = sig_ctrl_t
-            te = tr - 2000 / c
+            ce = float(path_sound_speed(c, alt))          # air plus froid en altitude
+            te = tr - 2000 / ce
             for _ in range(15):
                 px, py = lat_off * nx + v * (te - tcpa) * ux, lat_off * ny + v * (te - tcpa) * uy
-                te = tr - np.sqrt(px ** 2 + py ** 2 + alt ** 2) / c
+                te = tr - np.sqrt(px ** 2 + py ** 2 + alt ** 2) / ce
             px, py = lat_off * nx + v * (te - tcpa) * ux, lat_off * ny + v * (te - tcpa) * uy
             r = np.sqrt(px ** 2 + py ** 2 + alt ** 2)
             vr = v * (-(px * ux + py * uy)) / r
-            audio_ctrl.append((f0 * c / (c - vr), 900.0 / r))
+            audio_ctrl.append((f0 * ce / (ce - vr), 900.0 / r))
     pd.DataFrame(rows, columns=["time", "icao24", "callsign", "type", "lat", "lon", "alt_baro_ft", "alt_geom_ft",
                                 "gs_kt", "track_deg"]) \
         .sample(frac=1, random_state=1).to_csv(os.path.join(a.outdir, "demo_tracks.csv"), index=False)
@@ -1646,6 +1762,8 @@ def add_locate_args(q, tracks_required=True):
     q.add_argument("--refine-step", type=float, default=200)
     q.add_argument("--max-refine", type=int, default=150, help="hypotheses affinees apres pre-classement")
     q.add_argument("--silence-factor", type=float, default=1.0)
+    q.add_argument("--no-profile", dest="use_profile", action="store_false",
+                   help="hypotheses a la seule vitesse ajustee (ancien comportement, pour comparer)")
     q.add_argument("--silence-penalty", type=float, default=0.5, help="Hz ajoutes par avion proche non entendu")
     q.add_argument("--heard", nargs="*", default=[],
                    help="autres passages detectes dans l'audio (non utilises) : un avion proche dont le passage "

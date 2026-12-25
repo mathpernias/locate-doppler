@@ -63,7 +63,14 @@ Dans la section **2. Passages d'avions** :
 
 ## Bon à savoir
 
-- Il faut au moins **2 passages d'avions à hélice** bien audibles : en pratique 1 à 2 h d'enregistrement.
+- Il faut idéalement **2 passages d'avions à hélice** bien audibles : en pratique 1 à 2 h d'enregistrement.
+  Un seul passage donne une liste de lieux possibles, et seulement si l'heure est connue à quelques minutes près.
+- **Température** : indique celle du jour au sol. Le moteur en déduit la vitesse du son le long du trajet,
+  en tenant compte de l'air plus froid en altitude (−6,5 °C par km) : un avion à 5 km est entendu à travers
+  un air ~16 °C plus froid, ce qui change sa vitesse apparente d'environ 3 %.
+- **Vitesse possible** (tableau des passages) : plage de vitesses pour lesquelles la courbe colle encore.
+  Une courbe courte ou bruitée laisse une plage large (⚠) : la localisation teste alors chaque avion à sa vraie
+  vitesse ADS-B, avec la distance qui lui correspond, mais un tel passage départage mal les lieux.
 - Les traces d'un jour sont publiées par adsb.lol **le lendemain** : un enregistrement fait aujourd'hui
   ne peut être analysé que demain.
 - Connaître l'heure, même à ±30 min près, réduit beaucoup les fausses pistes.
