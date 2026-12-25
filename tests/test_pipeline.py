@@ -36,3 +36,25 @@ def test_la_marge_ne_charge_pas_un_jour_de_plus():
     t0, t1, jours = P.track_window(debut, 0, 3600)
     assert jours == [dt.date(2026, 9, 8)]
     assert t0 == debut - 900 and t1 < debut + 3600
+
+
+def test_archive_au_nom_inhabituel(tmp_path):
+    """Fin mai et début juin 2025, adsb.lol a publié ses archives sous « prod-0tmp »."""
+    jour = dt.date(2025, 6, 2)
+    noms = [tmp_path / f"v2025.06.02-planes-readsb-prod-0tmp.tar.{s}" for s in ("aa", "ab")]
+    for n in noms:
+        n.write_bytes(b"x")
+    chemins, _ = P.local_archive(jour, (str(tmp_path),))
+    assert chemins == [str(n) for n in noms]
+
+
+def _passage(raie_f):
+    return dict(v_ms=45.0, d_slant_m=1500.0, f0_hz=68.0, t=[0.0, 60.0, 120.0], t_cpa_rx_s=60.0,
+                raie_t=[0.0, 60.0, 120.0], raie_f=raie_f)
+
+
+def test_moteur_sur_place_ecarte():
+    """Un parc sans avion : des raies qui ne varient que de 5 à 11 % ne sont pas des passages."""
+    ok, raison = P.plausibility(_passage([69.0, 67.0, 65.0]))
+    assert not ok and "ne baisse presque pas" in raison
+    assert P.plausibility(_passage([90.0, 75.0, 62.0]))[0]

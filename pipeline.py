@@ -324,11 +324,15 @@ def _head(url):
         return None
 
 
+# Variantes de nom des archives adsb.lol ; « 0tmp » est utilise par ex. fin mai et debut juin 2025.
+INSTANCES = ("prod-0", "prod-0tmp", "prod-1", "prod-1tmp")
+
+
 def list_assets(day):
     """Fichiers de l'archive adsb.lol d'un jour UTC : [(nom, url, taille)]."""
     tagday = day.strftime("%Y.%m.%d")
     repo = f"adsblol/globe_history_{day.year}"
-    for inst in ("prod-0", "prod-1"):
+    for inst in INSTANCES:
         tag = f"v{tagday}-planes-readsb-{inst}"
         try:   # 1) API GitHub
             req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", headers=UA)
@@ -390,7 +394,7 @@ def local_archive(day, extra_dirs=()):
     for d in [_day_dir(day), *[x for x in extra_dirs if x]]:
         if not os.path.isdir(d):
             continue
-        for inst in ("prod-0", "prod-1"):
+        for inst in INSTANCES:
             base = os.path.join(d, f"v{tag}-planes-readsb-{inst}.tar")
             if os.path.isfile(base):
                 return [base], False
@@ -799,12 +803,25 @@ def spectro(audio, out_png, tmin=None, tmax=None, fmin=40, fmax=600):
     return out_png
 
 
+# Un avion a 40 m/s ou plus fait baisser le son d'au moins 27 % sur un passage complet. Mesure sur trois
+# enregistrements : 36 % et plus pour les avions identifies, 11 % au plus pour les raies d'un parc sans avion.
+VARIATION_MIN = 0.15
+
+
+def pitch_drop(r):
+    """Variation relative de hauteur de la raie suivie (0,4 = 40 %), ou None sans raie."""
+    return max(r["raie_f"]) / min(r["raie_f"]) - 1 if r.get("raie_f") else None
+
+
 def plausibility(r):
     """Un passage d'avion a helice est-il physiquement credible ? Renvoie (ok, raison)."""
     v, d = r["v_ms"], r["d_slant_m"]
     tau = d / max(v, 1e-6)                        # duree caracteristique du virage de frequence
     t = np.asarray(r["t"])
     avant, apres = (r["t_cpa_rx_s"] - t.min()) / tau, (t.max() - r["t_cpa_rx_s"]) / tau
+    drop = pitch_drop(r)
+    if drop is not None and drop < VARIATION_MIN:
+        return False, "le son ne baisse presque pas : moteur sur place ou machine"
     if v < 40:
         return False, f"trop lent pour un avion ({v / D.KT:.0f} kt)"
     if v > 170:

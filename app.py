@@ -503,7 +503,7 @@ if S.passes:
         "moment": P._mmss(r["t_cpa_rx_s"]),
         "avis": pass_opinion(r),
         "raie": (r["raie_t"][-1] - r["raie_t"][0]) if r.get("raie_t") else 0,
-        "variation": 100 * (max(r["raie_f"]) / min(r["raie_f"]) - 1) if r.get("raie_t") else 0,
+        "variation": 100 * (P.pitch_drop(r) or 0),
         "vitesse": (lambda pl: f"{pl[0]}–{pl[1]} kt" if pl else "?")(r.get("v_plage_kt")),
         "distance": r["d_slant_m"] / 1000,
     } for k, r in labels.items()])
@@ -527,6 +527,10 @@ if S.passes:
                        "distance": st.column_config.NumberColumn("Distance min", format="%.1f km",
                                                                  help="En supposant un vol tout droit."),
                    })
+    if not any(r.get("plausible", True) for r in S.passes):
+        st.warning("**Probablement aucun avion à hélice dans cet enregistrement.** Les sons trouvés ne baissent pas comme "
+                   "le ferait un avion qui passe : sans avion, le lieu ne peut pas être retrouvé. Regarde le spectrogramme "
+                   "pour vérifier, ou essaie un enregistrement plus long, dehors et loin de la circulation.")
 elif S.get("searched"):
     st.warning("Aucun passage net trouvé automatiquement. Regarde le spectrogramme : une courbe qui descend sur 1 à 3 min "
                "est un avion. Ajoute-la à la main ci-dessous.")
