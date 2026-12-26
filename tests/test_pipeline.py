@@ -58,3 +58,10 @@ def test_moteur_sur_place_ecarte():
     ok, raison = P.plausibility(_passage([69.0, 67.0, 65.0]))
     assert not ok and "ne baisse presque pas" in raison
     assert P.plausibility(_passage([90.0, 75.0, 62.0]))[0]
+
+
+def test_turbopropulseur_rapide_garde():
+    """Un Dash 8-400 croise à 360 kt : son passage ne doit pas être écarté, contrairement à un jet."""
+    r = _passage([160.0, 100.0, 70.0]) | dict(d_slant_m=10000.0, f0_hz=90.0)
+    assert P.plausibility(r | dict(v_ms=180.0)) == (True, "")
+    assert "trop rapide" in P.plausibility(r | dict(v_ms=235.0))[1]

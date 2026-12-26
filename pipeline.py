@@ -808,6 +808,9 @@ def spectro(audio, out_png, tmin=None, tmax=None, fmin=40, fmax=600):
 VARIATION_MIN = 0.15
 
 
+V_MAX_HELICE = 215.0   # m/s (418 kt) : un Dash 8-400 croise a 360 kt, plus le vent arriere
+
+
 def pitch_drop(r):
     """Variation relative de hauteur de la raie suivie (0,4 = 40 %), ou None sans raie."""
     return max(r["raie_f"]) / min(r["raie_f"]) - 1 if r.get("raie_f") else None
@@ -824,7 +827,7 @@ def plausibility(r):
         return False, "le son ne baisse presque pas : moteur sur place ou machine"
     if v < 40:
         return False, f"trop lent pour un avion ({v / D.KT:.0f} kt)"
-    if v > 170:
+    if v > V_MAX_HELICE:
         return False, f"trop rapide pour une hélice ({v / D.KT:.0f} kt)"
     if d < 300:
         return False, f"trop proche ({d:.0f} m) : voiture ou machine ?"
@@ -850,7 +853,7 @@ def speed_spread(r):
 AMBIGU = 1.5     # au-dela, vitesse et distance se compensent : la courbe ne suffit pas a les separer
 
 
-def annotate_passes(passes, n_auto=2, min_gap=120):
+def annotate_passes(passes, n_auto=2, min_gap=60):
     """Marque vraisemblance et doublons, puis choisit automatiquement n_auto passages credibles,
     distincts et espaces d'au moins min_gap secondes. Les passages a vitesse mal determinee restent
     utilisables mais passent apres les autres dans le choix automatique."""
