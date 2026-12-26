@@ -876,6 +876,9 @@ def annotate_passes(passes, n_auto=2, min_gap=60):
         ok, why = plausibility(r)
         if r.get("manuel"):     # choisi par l'utilisateur : on previent sans l'exclure
             r["plausible"], r["raison"] = True, ("⚠ " + why) if not ok else ""
+        elif r.get("courbe"):   # courbe faible : jugee par la recherche d'ensemble, pas une par une
+            r["plausible"], r["raison"] = True, ""
+            continue
         else:
             r["plausible"], r["raison"] = ok, why
         if r["plausible"] and not r["raison"] and speed_spread(r) > AMBIGU:
@@ -885,7 +888,7 @@ def annotate_passes(passes, n_auto=2, min_gap=60):
                   key=lambda r: (speed_spread(r) > AMBIGU, -r.get("quality", 0)))
     kept = []
     for r in good:
-        twin = next((k for k in kept if abs(k["t_cpa_rx_s"] - r["t_cpa_rx_s"]) < 30), None)
+        twin = None if r.get("courbe") else next((k for k in kept if abs(k["t_cpa_rx_s"] - r["t_cpa_rx_s"]) < 30), None)
         if twin:
             r["plausible"], r["raison"] = False, f"doublon probable de {pass_label(os.path.basename(twin['fichier'])[:-5])}"
         else:
@@ -896,19 +899,27 @@ def annotate_passes(passes, n_auto=2, min_gap=60):
             chosen.append(r)
     for r in passes:
         r["utiliser"] = r in chosen
+    if any(r.get("courbe") for r in passes):      # recherche d'ensemble : toutes les courbes, les fausses pesent peu
+        chosen = [r for r in passes if r.get("courbe") or r.get("manuel")]
+        for r in chosen:
+            r["utiliser"] = True
     return chosen
 
 
-def detect(audio, job_dir, temp_c=15, workers=1):
+def detect(audio, job_dir, temp_c=15, workers=1, ensemble=False):
+    """Passages automatiques. ensemble : toutes les courbes, meme faibles (ensemble.py), au lieu des seuls beaux passages."""
     outdir = os.path.join(job_dir, "passages")
     if os.path.isdir(outdir):   # efface les passages automatiques d'une analyse precedente (garde les manuels)
         for f in os.listdir(outdir):
-            if f.startswith("pass_") and f.endswith((".json", ".png")):
+            if f.startswith(("pass_", "courbe_")) and f.endswith((".json", ".png")):
                 os.remove(os.path.join(outdir, f))
-    run_isolated("doppler_locate.py", ["detect", audio, "--outdir", outdir, "--temp-c", temp_c, "--workers", workers])
+    if ensemble:
+        run_isolated("ensemble.py", ["courbes", audio, "--outdir", outdir, "--temp-c", temp_c])
+    else:
+        run_isolated("doppler_locate.py", ["detect", audio, "--outdir", outdir, "--temp-c", temp_c, "--workers", workers])
     passes = []
     for f in sorted(os.listdir(outdir)):
-        if f.startswith("pass_") and f.endswith(".json"):
+        if f.startswith("courbe_" if ensemble else "pass_") and f.endswith(".json"):
             r = json.load(open(os.path.join(outdir, f)))
             r["fichier"] = os.path.join(outdir, f)
             passes.append(r)
@@ -1028,6 +1039,26 @@ def locate_trajectory(pass_files, tracks_csv, audio, start_utc, uncert_s, job_di
     return res, base + "_best.png", chance, seen
 
 
+def locate_ensemble(pass_files, tracks_csv, start_utc, uncert_s, job_dir, temp_c=15, box=None, workers=1, auto_elev=True,
+                    progress=None):
+    """Lieu et heure qui expliquent le plus de courbes a la fois (voir ensemble.py lieu). Renvoie (candidats, image)."""
+    out = os.path.join(job_dir, "candidats.csv")
+    base = out[:-4]
+    for f in (out, base + "_best.png", base + "_traces.json", base + "_hasard.json", base + "_autres.json"):
+        if os.path.exists(f):                          # ne jamais montrer l'image d'un calcul precedent
+            os.remove(f)
+    args = ["lieu", *pass_files, "--tracks", tracks_csv, "--start", start_utc, "--start-uncert", uncert_s, "--temp-c", temp_c,
+            "--bbox=" + ",".join(str(v) for v in box), "--workers", workers, "--progress", "-o", out]
+    if not auto_elev:
+        args.append("--no-auto-elev")
+    run_isolated("ensemble.py", args, progress)
+    try:
+        res = pd.read_csv(out, keep_default_na=False)
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        res = pd.DataFrame()
+    return res, base + "_best.png"
+
+
 def distance_km(lat1, lon1, lat2, lon2):
     return float(np.hypot((lat1 - lat2) * 111.2, (lon1 - lon2) * 111.2 * np.cos(np.radians(lat1))))
 
@@ -1061,7 +1092,17 @@ def confidence(res, chance=(), n_passes=2, method="trajectoire", clock=None, oth
     hz = float(best.residual_hz)
     noise_ok = float(best.get("near_aircraft", 0) or 0) >= 8 and float(best.get("broadband_z", 0) or 0) >= 3
     why = []
-    if method != "trajectoire":
+    if method == "ensemble":
+        # Le deuxieme lieu, choisi parmi des milliers, montre ce que donne le hasard. Mesures : 6,5 a 15 points d'avance
+        # pour les trois lieux connus, 4 au plus entre deux lieux dus au hasard (heures impossibles).
+        lead = float(best.score - other.score) if other is not None else 0.0
+        ok, total = int(best.expliquees), int(best.courbes)
+        level = "élevée" if lead >= 10 and ok >= 5 else "moyenne" if lead >= 6 and ok >= 3 else "faible"
+        why.append(f"{ok} courbes sur {total} correspondent à un avion réel vu de ce lieu")
+        why.append(f"ce lieu a {lead:.0f} point{'s' if lead >= 1.5 else ''} d'avance sur le suivant" + (
+            "" if level == "élevée" else " : c'est assez net, mais pas certain" if level == "moyenne" else
+            ", autant que ce que donne le hasard. Un enregistrement plus long ou une heure plus précise aiderait"))
+    elif method != "trajectoire":
         level = "élevée" if hz < 1.0 and margin > 0.3 else "moyenne" if hz < 1.5 and margin > 0.1 else "faible"
         if n_passes == 1 and level != "faible":
             level = "moyenne" if level == "élevée" else "faible"
@@ -1109,8 +1150,8 @@ def confidence(res, chance=(), n_passes=2, method="trajectoire", clock=None, oth
     if other is None:
         why.append("aucun autre lieu possible trouvé")
     else:
-        why.append(f"le deuxième lieu possible est à {distance_km(best.lat, best.lon, other.lat, other.lon):.0f} km "
-                   f"({other.residual_hz:.2f} Hz, contre {hz:.2f} Hz ici)")
+        why.append(f"le deuxième lieu possible est à {distance_km(best.lat, best.lon, other.lat, other.lon):.0f} km"
+                   + ("" if method == "ensemble" else f" ({other.residual_hz:.2f} Hz, contre {hz:.2f} Hz ici)"))
     return level, why
 
 
@@ -1196,6 +1237,8 @@ def spec_data(audio):
 def pass_label(name):
     if name.startswith("pass_"):
         return "P" + name[5:]
+    if name.startswith("courbe_"):
+        return "C" + name[7:]
     if name.startswith("manuel_"):
         return "M" + name.split("_")[1]
     return name

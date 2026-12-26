@@ -24,22 +24,39 @@ heure connue à ±15 min.*
    ce jour-là. Zone et fuseau sont retenus pour la prochaine fois.
 4. **1 · L'enregistrement** : dépose ton fichier (mp3, m4a, wav, mp4…), puis vérifie la date, l'heure et son
    incertitude.
-5. **2 · Les passages d'avions** : clique sur **Chercher les passages** (environ 1 min par heure de son), puis coche
-   dans le tableau ceux qui servent à localiser. Clique sur un passage pour voir sa raie de près et l'écouter,
-   seule et amplifiée.
+5. **2 · Les passages d'avions** : clique sur **Chercher les passages** (moins d'une minute par heure de son). Toutes les
+   courbes trouvées sont cochées : laisse-les, sauf celles qui viennent à coup sûr d'autre chose. Clique sur un passage
+   pour voir sa raie de près et l'écouter, seule et amplifiée.
 6. **3 · Le lieu** : clique sur **📍 Localiser**. Les trajets du jour sont téléchargés au besoin (environ 4 Go par
    jour, une seule fois). Tu obtiens les coordonnées, l'heure réelle de début, une **confiance expliquée**, la carte
    du vol des avions, et la **preuve** : la courbe entendue et celle calculée depuis le vol réel.
 
 ## Comment le lieu est trouvé
 
-- **Par trajectoire** (par défaut) : l'app suit la raie de l'avion en continu et la compare au vol réel de chaque
-  avion, vu de milliers de lieux et d'heures possibles. Un avion qui **tourne** laisse une courbe avec des bosses,
-  presque unique : un seul passage peut suffire.
+- **Toutes les courbes** (par défaut) : l'app relève même les courbes très faibles, jets compris, et cherche le lieu et
+  l'heure qui en expliquent le plus à la fois. Près d'un grand aéroport, presque toute courbe trouve un avion qui lui va :
+  chaque accord compte donc selon qu'il serait **surprenant par hasard**. Une courbe fausse ou mal suivie ne pèse presque
+  rien, et la position finale n'utilise que les courbes expliquées.
+- **Quelques passages choisis** (volet Recherche) : compare un à quatre beaux passages au vol réel de chaque avion. Un
+  avion qui **tourne** laisse une courbe avec des bosses, presque unique : un seul passage peut suffire. À essayer quand
+  l'enregistrement est court et donne moins de quatre courbes.
 - **En ligne droite** (ancienne méthode, volet Recherche) : suppose un vol rectiligne à vitesse constante. Plus
   rapide, mais se trompe dès que l'avion tourne.
 
-La **confiance** vient surtout du **test du hasard** : la même recherche est refaite à des heures où l'enregistrement
+Avec « Toutes les courbes », la **confiance** dépend de l'avance du premier lieu sur le deuxième, choisi parmi des milliers :
+il montre ce que donne le hasard. Mesures sur trois enregistrements dont le lieu est connu, **sans aucune aide** (courbes
+trouvées et choisies par l'app) :
+
+| Enregistrement | Heure connue à | Erreur | Avance | Confiance | Avant |
+|---|---|---|---|---|---|
+| Montréal, 1 h 10, avions à 4 km et plus | ±30 min | 260 à 380 m selon la température indiquée | 15 | élevée | 31 km |
+| Polder néerlandais, 1 h | ±15 min | 117 m | 14 | élevée | 500 m |
+| Oyster Bay, 1 h, zone de 1 200 × 1 500 km | ±15 min | 24 m | 6,5 | moyenne | 80 m |
+| Montréal et polder à des heures fausses | | | 4 au plus | faible | |
+
+Les seuils ont été choisis sur ces trois enregistrements : attends-toi à moins bien sur d'autres.
+
+Avec « Quelques passages choisis », la confiance vient surtout du **test du hasard** : la même recherche est refaite à des heures où l'enregistrement
 n'a pas pu avoir lieu. Si elle y trouve un accord aussi bon, le lieu proposé peut être une coïncidence et l'app
 l'annonce comme une simple piste. Deux autres contrôles peuvent la baisser :
 
@@ -86,7 +103,7 @@ Les bourdonnements de machines ou les voitures peuvent créer de faux « passage
 
 ## Bon à savoir
 
-- Il faut idéalement **2 passages d'avions à hélice** bien audibles : en pratique 1 à 2 h d'enregistrement.
+- Il faut idéalement **5 courbes d'avions ou plus**, même faibles : en pratique 1 à 2 h d'enregistrement, dehors.
   Un seul passage suffit si l'avion a tourné ; sinon, il ne donne que des pistes.
 - **Température** : indique celle du jour au sol. Le moteur en déduit la vitesse du son le long du trajet,
   en tenant compte de l'air plus froid en altitude (−6,5 °C par km) : un avion à 5 km est entendu à travers
@@ -131,6 +148,7 @@ fichier dans **Fichier de traces externe** (barre de gauche).
 |---|---|
 | `app.py` | Interface (Streamlit) : dépôt du fichier, réglages, affichage des résultats |
 | `pipeline.py` | Enchaînement sans interface : infos audio, téléchargement et conversion adsb.lol, détection, localisation |
+| `ensemble.py` | Recherche d'ensemble : courbes faibles, surprise de chaque accord, choix du lieu (`python ensemble.py -h`) |
 | `doppler_locate.py` | Moteur : spectrogramme, modèle Doppler, détection, recherche et classement des positions. Utilisable seul en ligne de commande (`python doppler_locate.py -h`) |
 
 Rejouer la recherche par trajectoire : `python doppler_locate.py trajectoire -h`.

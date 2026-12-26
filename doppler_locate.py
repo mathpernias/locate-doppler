@@ -1758,9 +1758,24 @@ def traj_doppler(tr, t0, n, lat0, lon0, gx, gy, ground, c):
     return np.stack([np.interp(tq, a, b, left=np.nan, right=np.nan) for a, b in zip(ta, g)])
 
 
-def _fit_level(H, f, keep=1.0):
+def _fit_level(H, f, keep=1.0, holes=0.0):
     """Ecart quadratique (Hz) entre f et f0*H, f0 libre. keep < 1 : ignore la pire fraction des points (le suivi
-    peut deraper en bout de raie)."""
+    peut deraper en bout de raie). holes : part de points sans position d'avion toleree (sinon l'ecart est NaN)."""
+    ok = np.isfinite(H)
+    if holes > 0 and not ok.all():
+        n = ok.sum(-1)
+        H, f = np.where(ok, H, 0.0), np.where(ok, f, 0.0)
+        f0 = (H * f).sum(-1) / np.maximum((H * H).sum(-1), 1e-9)
+        e = np.where(ok, np.abs(f0[..., None] * H - f), np.inf)
+        if keep < 1.0:
+            q = np.maximum(np.minimum(np.ceil(keep * ok.shape[-1]).astype(int), n) - 1, 0)   # trous compris dans la part ignoree
+            m = e <= np.take_along_axis(np.sort(e, -1), q[..., None], -1)
+            f0 = (H * f * m).sum(-1) / np.maximum((H * H * m).sum(-1), 1e-9)
+            e = np.where(ok & m, np.abs(f0[..., None] * H - f), 0.0)
+            v = np.sqrt((e ** 2).sum(-1) / np.maximum((ok & m).sum(-1), 1))
+        else:
+            v = np.sqrt((np.where(ok, np.minimum(e, 6.0), 0.0) ** 2).sum(-1) / np.maximum(n, 1))
+        return np.where(n >= (1 - holes) * ok.shape[-1], v, np.nan)
     f0 = (H * f).sum(-1) / (H * H).sum(-1)
     e = np.abs(f0[..., None] * H - f)
     if keep < 1.0:
@@ -1775,7 +1790,15 @@ _TJ = {}
 
 
 def _traj_init(tracks, ridges, cfg):
-    _TJ.update(tracks=tracks, ridges=ridges, cfg=cfg)
+    """Prepare un processus : traces, raies, reglages, et position de chaque avion toutes les 10 s (_traj_near)."""
+    lo = cfg["t_start"] - cfg["uncert"] + min(t[0] for t, _ in ridges) - 120
+    hi = cfg["t_start"] + cfg["uncert"] + max(t[-1] for t, _ in ridges) + 120
+    g = np.arange(lo, hi + 10, 10.0)
+    pos = np.full((2, len(tracks), len(g)), np.nan, np.float32)
+    for k, tr in enumerate(tracks):
+        for q, v in enumerate((tr.lat, tr.lon)):
+            pos[q, k] = np.interp(g, tr.t, v, left=np.nan, right=np.nan)
+    _TJ.update(tracks=tracks, ridges=ridges, cfg=cfg, t0=lo, pos=pos)
 
 
 def _traj_coarse(job):
@@ -1819,7 +1842,7 @@ def _traj_coarse(job):
             ci, oi = np.nonzero(near[cell])
             idx = np.round(offs[oi] - offs[0]).astype(int)[:, None] + np.round(t[sel] - t[0]).astype(int)
             lev = np.full(near[cell].shape, np.inf)
-            lev[ci, oi] = np.nan_to_num(_fit_level(G[ci[:, None], idx], f[sel]), nan=np.inf)
+            lev[ci, oi] = np.nan_to_num(_fit_level(G[ci[:, None], idx], f[sel], holes=g.get("holes", 0.0)), nan=np.inf)
             jb = lev.argmin(1)
             v = lev[np.arange(len(cell)), jb]
             out += [(float(v[i]), float(cla[cell[i]]), float(clo[cell[i]]), float(offs[jb[i]]), e, k)
@@ -1836,17 +1859,25 @@ def _traj_coarse(job):
 
 def _traj_near(lat, lon, off, e0, k0):
     """Pour chaque raie, avions assez proches du lieu au moment de cette raie."""
-    tracks, g, ks = _TJ["tracks"], _TJ["cfg"], []
+    g, pos, ks = _TJ["cfg"], _TJ["pos"], []
     for e, (t, _) in enumerate(_TJ["ridges"]):
         ta = g["t_start"] + off + 0.5 * (t[0] + t[-1]) - 15.0
-        near = [k0] if e == e0 else []
-        for k, tr in enumerate(tracks):
-            if k not in near and tr.t[0] <= ta <= tr.t[-1]:
-                i = int(np.clip(np.searchsorted(tr.t, ta), 0, len(tr.t) - 1))
-                if np.hypot(*to_enu(tr.lat[i], tr.lon[i], lat, lon)) < g["rmax"] * 1.4:
-                    near.append(k)
+        i = int(np.clip(round((ta - _TJ["t0"]) / 10.0), 0, pos.shape[2] - 1))
+        with np.errstate(invalid="ignore"):
+            near = np.flatnonzero(np.hypot(*to_enu(pos[0, :, i], pos[1, :, i], lat, lon)) < g["rmax"] * 1.4).tolist()
+        if e == e0 and k0 is not None:
+            near = [k0] + [k for k in near if k != k0]
         ks.append(near)
     return ks
+
+
+def _surprise(null, lev, n):
+    """-ln(probabilite qu'au moins un des n avions proches colle aussi bien par hasard), fois le poids de la raie.
+    Pres d'un grand aeroport, presque toute raie trouve un avion qui lui va : un tel accord ne doit rien peser."""
+    lq, pq, w = null
+    x = np.log(np.maximum(np.where(np.isfinite(lev), lev, 99.0), 0.35))      # 0,35 Hz : bruit du suivi
+    p1 = np.exp(np.interp(x, lq, pq))
+    return -w * np.log(np.maximum(-np.expm1(max(n, 1) * np.log1p(-np.minimum(p1, 0.999))), 1e-12))
 
 
 def _traj_joint(lat, lon, X, Y, offs, ks, ground, pts, keep):
@@ -1854,19 +1885,23 @@ def _traj_joint(lat, lon, X, Y, offs, ks, ground, pts, keep):
     l'explique le mieux (le meme ou un autre). Un passage parasite est plafonne : il ne ruine pas le bon lieu."""
     tracks, ridges, g = _TJ["tracks"], _TJ["ridges"], _TJ["cfg"]
     shape, tot, who, lev_e, n_tot = (len(X), len(offs)), 0.0, [], [], 0
-    for (t, f), near in zip(ridges, ks):
+    for e, ((t, f), near) in enumerate(zip(ridges, ks)):
+        w = len(t)
         sel = np.unique(np.linspace(0, len(t) - 1, min(len(t), pts)).astype(int))
         idx = np.round(offs - offs[0]).astype(int)[:, None] + np.round(t[sel] - t[0]).astype(int)
         L = np.full((max(1, len(near)), *shape), np.inf)
         for q, k in enumerate(near):
             G = traj_doppler(tracks[k], g["t_start"] + offs[0] + t[0], int(offs[-1] - offs[0] + t[-1] - t[0]) + 2,
                              lat, lon, X, Y, ground, g["c"])
-            L[q] = np.nan_to_num(_fit_level(G[:, idx], f[sel], keep), nan=np.inf)
+            L[q] = np.nan_to_num(_fit_level(G[:, idx], f[sel], keep, g.get("holes", 0.0)), nan=np.inf)
         who.append(L.argmin(0))
         lev_e.append(L.min(0))
-        tot = tot + len(t) * np.minimum(lev_e[-1], g["cap"]) ** 2
-        n_tot += len(t)
-    return np.sqrt(tot / n_tot), who, lev_e
+        if g.get("null"):
+            tot = tot - _surprise(g["null"][e], lev_e[-1], len(near))
+            continue
+        tot = tot + w * np.minimum(lev_e[-1], g["cap"]) ** 2
+        n_tot += w
+    return (tot if g.get("null") else np.sqrt(tot / n_tot)), who, lev_e
 
 
 def _traj_prescore(job):
@@ -1904,7 +1939,7 @@ def _traj_refine(job):
 
 def traj_search(tracks, ridges, cfg, a, say, elevation=True, max_refine=None):
     """Recherche complete (grossiere, croisement des raies, affinage) ; resultats tries du meilleur au moins bon."""
-    jobs = [(e, k) for k in range(len(tracks)) for e in range(len(ridges))]
+    jobs = [(e, k) for k in cfg.get("seed_tracks", range(len(tracks))) for e in cfg.get("seeds", range(len(ridges)))]
     workers = max(1, int(a.workers or 1))
     max_refine = max_refine or a.max_refine
     pool = None

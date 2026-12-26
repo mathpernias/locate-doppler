@@ -108,7 +108,7 @@ except (OSError, ValueError):
 ZONES = [*P.REGIONS, "Personnalisée"]
 FUSEAUX = ["America/Toronto", "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
            "America/Halifax", "Europe/Paris", "Europe/London", "UTC"]
-METHODES = ["Par trajectoire (conseillé)", "En ligne droite (ancienne méthode)"]
+METHODES = ["Toutes les courbes (conseillé)", "Quelques passages choisis", "En ligne droite (ancienne méthode)"]
 
 with st.sidebar:
     st.header("Réglages")
@@ -140,18 +140,19 @@ with st.sidebar:
 
     with st.expander("Recherche"):
         method = st.radio("Méthode", METHODES, key="w_method",
-                          help="Par trajectoire : compare la courbe entière au vol réel de chaque avion, virages "
-                               "compris. En ligne droite : suppose un avion qui vole tout droit ; plus rapide, mais "
-                               "se trompe dès que l'avion tourne.")
-        by_traj = method == METHODES[0]
-        props_only = st.checkbox("Avions à hélice seulement", True,
+                          help="Toutes les courbes : relève même les plus faibles, jets compris, et cherche le lieu "
+                               "qui en explique le plus à la fois. Quelques passages choisis : compare un à quatre "
+                               "beaux passages au vol réel des avions ; utile si l'enregistrement est court. En ligne "
+                               "droite : suppose un avion qui vole tout droit, et se trompe dès qu'il tourne.")
+        by_all, by_traj = method == METHODES[0], method != METHODES[2]
+        props_only = st.checkbox("Avions à hélice seulement", True, disabled=by_all,
                                  help="Hélicoptères compris. Les jets ne produisent quasiment pas de raie nette.")
-        chance_test = st.checkbox("Test du hasard", True, disabled=not by_traj,
+        chance_test = st.checkbox("Test du hasard", True, disabled=by_all or not by_traj,
                                   help="Refait la recherche à des heures où l'enregistrement n'a pas pu avoir lieu, "
                                        "pour savoir si le résultat peut être une coïncidence. Double à peu près le temps "
                                        "de calcul, sans rien télécharger.")
         max_refine = st.select_slider("Lieux affinés", [150, 300, 600, 1000], 150 if by_traj else 600,
-                                      key=f"w_refine_{by_traj}", help="Plus = plus sûr mais plus lent.")
+                                      key=f"w_refine_{by_traj}", disabled=by_all, help="Plus = plus sûr mais plus lent.")
         same_ac, speed_tol, dist_tol, time_tol, match_r = False, 0.15, 0.3, 8, 3000
         if not by_traj:
             same_ac = st.checkbox("Autoriser le même avion pour deux passages", False, key="w_same_ac")
@@ -161,7 +162,7 @@ with st.sidebar:
                 speed_tol, dist_tol, time_tol, match_r = 0.35, 0.6, 20, 5000
         workers = st.slider("Cœurs utilisés", 1, os.cpu_count() or 2, P.default_workers())
     with st.expander("Automatisation"):
-        n_auto = st.select_slider("Passages proposés", [2, 3, 4], 2)
+        n_auto = st.select_slider("Passages proposés", [2, 3, 4], 2, disabled=by_all)
         auto_run = st.checkbox("Chercher les passages dès le dépôt du fichier", cfg.get("auto_run", False))
         remember("auto_run", auto_run)
         no_review = st.checkbox("Localiser sans me faire vérifier les passages", False,
@@ -374,7 +375,11 @@ def run_locate(pass_files):
     n = len(pass_files)
     label = f"Localisation avec {n} passage{'s' if n > 1 else ''}"
     S.chance, S.others = [], []
-    if by_traj:
+    if by_all:
+        S.results, S.best_png = progress_step(
+            f"Localisation avec {n} courbe{'s' if n > 1 else ''}", P.locate_ensemble, pass_files, S.tracks_csv,
+            center_utc.isoformat(), uncert, S.job, temp_c=temp_c, box=box, workers=workers)
+    elif by_traj:
         rest = [r["fichier"] for r in S.passes if r["fichier"] not in pass_files and r.get("plausible", True) and r.get("raie_t")]
         shifts, tracks = [], S.tracks_csv
         if chance_test and not ext_tracks:
@@ -391,7 +396,7 @@ def run_locate(pass_files):
                                      same_aircraft=same_ac, workers=workers, speed_tol=speed_tol, dist_tol=dist_tol,
                                      time_tol=time_tol, match_radius=match_r,
                                      heard=[r["fichier"] for r in S.passes])
-    S.loc = dict(n=n, method="trajectoire" if by_traj else "droite", noms=[plabel(r) for r in S.passes if r["fichier"] in pass_files],
+    S.loc = dict(n=n, method="ensemble" if by_all else "trajectoire" if by_traj else "droite", noms=[plabel(r) for r in S.passes if r["fichier"] in pass_files],
                  clock=None if clock is None else clock.isoformat())
     S.loc_passes, S.loc_start, S.loc_uncert = list(pass_files), center_utc.isoformat(), uncert
     S.pop("check", None)
@@ -473,13 +478,19 @@ def clip_bytes(path, mtime, t0, t1, passe_json=None):
 
 
 st.subheader("2 · Les passages d'avions", divider="gray")
+if S.passes and S.get("found_all", by_all) != by_all:      # l'autre methode releve d'autres passages
+    S.passes, S.results, S.searched = [r for r in S.passes if r.get("manuel")], None, False
+    S.sel_version = S.get("sel_version", 0) + 1
+    S.pop("goto", None)
+S.found_all = by_all
 go = st.button("🔎 Chercher les passages" if not S.passes else "🔎 Chercher à nouveau",
                type="secondary" if S.passes else "primary",
                help="Environ 1 min pour 1 h d'enregistrement. Tes passages ajoutés à la main sont gardés.")
 if go or (auto_run and S.pop("just_uploaded", False)):
     S.results = None
     manual = [r for r in S.passes if r.get("manuel")]
-    found, S.det_png = step("Recherche des passages d'avions dans le son", P.detect, S.audio, S.job, temp_c, workers)
+    found, S.det_png = step("Recherche des passages d'avions dans le son", P.detect, S.audio, S.job, temp_c, workers,
+                             ensemble=by_all)
     S.passes = found + manual
     P.annotate_passes(S.passes, n_auto)
     S.searched = True
@@ -506,8 +517,12 @@ if sel_key in S:                                      # applique les clics AVANT
 pj = json.dumps(P.passes_for_plot(S.passes, plabel))
 
 if S.passes:
-    st.write("Coche ceux qui servent à localiser. **Deux passages valent mieux qu'un**, et un avion qui tourne donne la "
-             "meilleure précision.")
+    if by_all:
+        st.write("Toutes les courbes trouvées sont cochées. **Laisse-les en général toutes** : une courbe fausse pèse peu. "
+                 "Décoche seulement celles qui viennent à coup sûr d'autre chose (voiture, machine).")
+    else:
+        st.write("Coche ceux qui servent à localiser. **Deux passages valent mieux qu'un**, et un avion qui tourne donne "
+                 "la meilleure précision.")
     tab = pd.DataFrame([{
         "utiliser": S.sel_base.get(k, False),
         "passage": k,
@@ -620,10 +635,14 @@ st.subheader("3 · Le lieu", divider="gray")
 chosen = [r for r in S.passes if r.get("utiliser")]
 names = ", ".join(plabel(r) for r in chosen)
 with st.container():          # emplacement fixe : les messages d'avancement qui s'effacent ne decalent pas les onglets
-    if st.button(f"📍 Localiser avec {names}" if chosen else "📍 Localiser", type="primary", disabled=not chosen):
+    if st.button((f"📍 Localiser avec {len(chosen)} courbes" if by_all and len(chosen) > 1 else
+                  f"📍 Localiser avec {names}") if chosen else "📍 Localiser", type="primary", disabled=not chosen):
         run_locate([r["fichier"] for r in chosen])
     if not chosen:
         st.caption("Coche au moins un passage dans le tableau de l'étape 2.")
+    elif by_all and len(chosen) < 4:
+        st.caption(f"Peu de courbes ({len(chosen)}) : le résultat sera fragile. Essaie aussi la méthode « {METHODES[1]} » "
+                   "(volet Recherche).")
     elif len(chosen) == 1 and S.get("results") is None:
         st.caption("Avec un seul passage, le lieu n'est sûr que si l'avion a tourné ou si l'heure est connue à quelques "
                    "minutes.")
