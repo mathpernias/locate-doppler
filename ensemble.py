@@ -115,6 +115,54 @@ def source_weights(ridges):
     return 1.0 / n
 
 
+# --------------------------------------------------------------------------- traces imprecises
+MLAT_HALF = 45.0        # s : demi-fenetre de la regression locale. Vitesse 2,5 fois plus precise qu'une trace brute ; plus
+                        # large gagne encore en ligne droite, mais arrondirait un virage serre
+MLAT_NOISE = 30.0       # m : en dessous, la trace vient d'un GPS et n'est pas touchee
+
+
+def straighten(tr, half=MLAT_HALF, noise=MLAT_NOISE):
+    """Redresse les parties bruitees d'une trace : regression locale quadratique (poids tricube) sur la position.
+    Renvoie True si la trace a ete modifiee.
+
+    Un avion qui n'emet pas sa position est localise par triangulation (« mlat ») : 70 m d'erreur en moyenne et jusqu'a
+    240 m pour un P68 passe a 1 km du micro, dont la courbe s'ecartait alors de 2,2 Hz au vrai lieu, et de 1,0 Hz une
+    fois la trace redressee. Le type de source n'est pas dans les traces converties : on le reconnait au bruit, qui saute
+    d'un point a l'autre. Un virage serre s'ecarte lui aussi de la regression, mais toujours du meme cote : on n'y touche
+    pas (a Oyster Bay, 114 traces sur 125 qui s'en ecartaient etaient des avions-ecoles en virage)."""
+    t = tr.t
+    n = len(t)
+    if n < 12:
+        return False
+    la0, lo0 = float(np.median(tr.lat)), float(np.median(tr.lon))
+    P = np.stack(D.to_enu(np.asarray(tr.lat, float), np.asarray(tr.lon, float), la0, lo0), 1)
+    a, b = np.searchsorted(t, t - half), np.searchsorted(t, t + half, side="right")
+    out = P.copy()
+    for i in range(n):
+        if b[i] - a[i] < 6:
+            continue
+        u = (t[a[i]: b[i]] - t[i]) / half
+        if u[0] > -0.2 or u[-1] < 0.2:            # bout de trace : rien de l'autre cote pour s'appuyer
+            continue
+        w = ((1 - np.abs(u) ** 3) ** 3 + 1e-3)[:, None]
+        M = np.stack([np.ones(len(u)), u, u * u], 1)
+        out[i] = np.linalg.lstsq(M * w, P[a[i]: b[i]] * w, rcond=None)[0][0]
+    r = P - out
+    if np.median(np.hypot(*r.T)) < noise / 3:     # trace GPS ordinaire
+        return False
+
+    def around(v, k=15):
+        return np.convolve(np.pad(v, k // 2, "edge"), np.ones(k) / k, "valid")
+    size = (r ** 2).sum(1)
+    follow = np.append((r[1:] * r[:-1]).sum(1), 0.0)             # positif si deux ecarts voisins vont du meme cote
+    noisy = (np.sqrt(around(size)) > noise) & (around(follow) < 0.3 * around(size))
+    if not noisy.any():
+        return False
+    mix = around(noisy.astype(float), 5)[:, None]                # passage progressif : pas de saut de vitesse
+    tr.lat, tr.lon = D.from_enu(*(P + mix * (out - P)).T, la0, lo0)
+    return True
+
+
 # --------------------------------------------------------------------------- ce que donne le hasard
 def _sel(t, n=40):
     return np.unique(np.linspace(0, len(t) - 1, min(len(t), n)).astype(int))
@@ -357,7 +405,9 @@ def cmd_lieu(a):
         a.tracks, t0 - a.start_uncert + min(t[0] for t, _ in ridges) - 120,
         t0 + a.start_uncert + max(t[-1] for t, _ in ridges) + 60, (box[0] - 0.2, box[1] - 0.3, box[2] + 0.2, box[3] + 0.3),
         None, a.geoid_n, max_alt=a.max_dist * 1.2) if len(tr.t) > 3]
-    print(f"{len(ridges)} courbes, {len(tracks)} avions, heure a ±{a.start_uncert / 60:.0f} min")
+    fixed = sum(straighten(tr) for tr in tracks)
+    print(f"{len(ridges)} courbes, {len(tracks)} avions ({fixed} trajectoires imprecises redressees), "
+          f"heure a ±{a.start_uncert / 60:.0f} min")
     if not tracks:
         sys.exit("Aucun avion dans la zone a cette heure : verifie la date, l'heure, le fuseau et la zone.")
     cfg = dict(c=D.speed_of_sound(a.temp_c), ground=float(a.ground_elev or 0.0), rmax=a.max_dist, step=1000.0, dt=4.0,

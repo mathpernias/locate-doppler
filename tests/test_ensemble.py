@@ -71,6 +71,52 @@ def test_lieu_malgre_des_courbes_fausses(tmp_path):
     assert abs((pd.Timestamp(top.start_utc) - pd.Timestamp(T0, unit="s", tz="UTC")).total_seconds()) < 3
 
 
+def _piste(x, y, t):
+    la, lo = D.from_enu(x, y, LAT, LON)
+    return D.Track("aaaaaa", pd.DataFrame(dict(t=T0 + t, lat=la, lon=lo, alt=500.0, gs=np.nan, trk=np.nan)))
+
+
+def test_trace_triangulee_redressee():
+    """Positions par triangulation (70 m de bruit, un point toutes les 8 s) : l'erreur baisse, virage compris."""
+    t = np.arange(0.0, 600.0, 8.0)
+    cap = np.radians(np.interp(t, [250, 350], [40, 130]))
+    x, y = np.cumsum(62 * 8 * np.sin(cap)), np.cumsum(62 * 8 * np.cos(cap))
+    b = np.random.default_rng(0).normal(0, 55, (2, len(t)))
+    p = _piste(x + b[0], y + b[1], t)
+    assert E.straighten(p)
+    u, v = D.to_enu(p.lat, p.lon, LAT, LON)
+    m = slice(4, -4)
+    avant, apres = np.hypot(*b)[m], np.hypot(u - x, v - y)[m]
+    assert np.median(apres) < 0.65 * np.median(avant)
+    assert apres.max() < avant.max()
+    def erreur_vitesse(a, b):                                   # c'est elle qui fausse la courbe Doppler
+        return np.median(np.hypot(np.gradient(a, t) - np.gradient(x, t), np.gradient(b, t) - np.gradient(y, t))[m])
+    assert erreur_vitesse(u, v) < 0.5 * erreur_vitesse(x + b[0], y + b[1])
+
+
+def test_trace_gps_intacte():
+    """Une trace précise ne doit pas changer d'un mètre, même dans un virage serré (3° par seconde)."""
+    t = np.arange(0.0, 400.0, 4.0)
+    cap = np.radians(np.interp(t, [150, 210], [0, 180]))
+    x, y = np.cumsum(60 * 4 * np.sin(cap)), np.cumsum(60 * 4 * np.cos(cap))
+    b = np.random.default_rng(0).normal(0, 5, (2, len(t)))
+    p = _piste(x + b[0], y + b[1], t)
+    avant = p.lat.copy()
+    assert not E.straighten(p)
+    assert (p.lat == avant).all()
+
+
+def test_avion_ecole_en_virage_intact():
+    """Trace GPS peu dense (un point toutes les 10 s) d'un avion qui enchaîne les virages : ce n'est pas du bruit."""
+    t = np.arange(0.0, 900.0, 10.0)
+    cap = np.radians(np.cumsum(np.where((t // 120) % 2 == 0, 18.0, -12.0)))
+    x, y = np.cumsum(50 * 10 * np.sin(cap)), np.cumsum(50 * 10 * np.cos(cap))
+    p = _piste(x, y, t)
+    avant = p.lat.copy()
+    assert not E.straighten(p)
+    assert (p.lat == avant).all()
+
+
 def _lieux(*lignes):
     return pd.DataFrame([dict(rank_score=-s, residual_hz=0.6, lat=la, lon=5.0, score=s, expliquees=n, courbes=10,
                               start_utc="2026-12-16T21:29:06+00:00") for s, la, n in lignes])

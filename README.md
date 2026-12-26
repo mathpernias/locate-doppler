@@ -44,17 +44,22 @@ heure connue à ±15 min.*
   rapide, mais se trompe dès que l'avion tourne.
 
 Avec « Toutes les courbes », la **confiance** dépend de l'avance du premier lieu sur le deuxième, choisi parmi des milliers :
-il montre ce que donne le hasard. Mesures sur trois enregistrements dont le lieu est connu, **sans aucune aide** (courbes
+il montre ce que donne le hasard. Mesures sur des enregistrements dont le lieu est connu, **sans aucune aide** (courbes
 trouvées et choisies par l'app) :
 
 | Enregistrement | Heure connue à | Erreur | Avance | Confiance | Avant |
 |---|---|---|---|---|---|
-| Montréal, 1 h 10, avions à 4 km et plus | ±30 min | 260 à 380 m selon la température indiquée | 15 | élevée | 31 km |
+| Montréal, 1 h 10, avions à 4 km et plus | ±30 min | 200 m avec la bonne température (370 m mesurés avant le dernier réglage, à 15 °C au lieu de 0) | 14 | élevée | 31 km |
 | Polder néerlandais, 1 h | ±15 min | 117 m | 14 | élevée | 500 m |
 | Oyster Bay, 1 h, zone de 1 200 × 1 500 km | ±15 min | 24 m | 6,5 | moyenne | 80 m |
+| Dunes de Loon op Zand, 1 h, deux avions utiles seulement | ±15 min | **non trouvé** (48 km) | 1 | faible | |
 | Montréal et polder à des heures fausses | | | 4 au plus | faible | |
 
-Les seuils ont été choisis sur ces trois enregistrements : attends-toi à moins bien sur d'autres.
+Les seuils ont été choisis sur les trois premiers : attends-toi à moins bien sur d'autres. Les dunes, testées après coup,
+montrent la limite : sans 4 ou 5 avions différents, le lieu ne sort pas, et l'app le dit.
+
+Un avion qui n'émet pas sa position est localisé par triangulation, à 70 m près en moyenne : sa trajectoire est redressée
+avant la comparaison, sans toucher aux vrais virages.
 
 Avec « Quelques passages choisis », la confiance vient surtout du **test du hasard** : la même recherche est refaite à des heures où l'enregistrement
 n'a pas pu avoir lieu. Si elle y trouve un accord aussi bon, le lieu proposé peut être une coïncidence et l'app
