@@ -1602,6 +1602,11 @@ def plot_best(res, events, tracks, t_start, a):
         off = t_start + res["offset"]
         rms, f0 = predict_rms(ev, tr, z0, z0, off, res["lat"], res["lon"], res["ground"], c, max_pts=10 ** 6)
         g = traj_doppler(tr, off + t.min(), int(t.max() - t.min()) + 1, res["lat"], res["lon"], z0, z0, res["ground"], c)[0]
+        if ev.get("raie_t"):                      # meme calcul que la recherche : f0 et ecart sur toute la raie
+            h = np.interp(t - t.min(), np.arange(len(g)), g)
+            ok = np.isfinite(h)
+            f0 = [(h[ok] * f[ok]).sum() / (h[ok] ** 2).sum()]
+            rms = [np.sqrt(((f0[0] * h[ok] - f[ok]) ** 2).mean())]
         ax.plot(t, f, "o", ms=2.6, color="#0089be", alpha=0.55, label="entendu")
         ax.plot(t.min() + np.arange(len(g)), f0[0] * g, "-", lw=1.8, color="#d62728", label="calculé depuis le vol réel")
         ax.set_title(f"{tr.callsign or tr.icao} ({tr.type or '?'})  ·  écart {rms[0]:.2f} Hz", fontsize=11)
@@ -1954,6 +1959,34 @@ def traj_search(tracks, ridges, cfg, a, say, elevation=True, max_refine=None):
     return uniq
 
 
+def explain_others(events, names, best, a, t_start, c, max_hz=1.5):
+    """Passages non utilises : le lieu et l'heure trouves les expliquent-ils aussi ? Tous types d'avions, car un jet
+    peut s'entendre. Renvoie une liste de dict (nom, ecart en Hz ou None si aucun avion proche, avion, explique)."""
+    out, z0, start = [], np.zeros(1), t_start + best["offset"]
+    ridges = [ridge_of(ev) for ev in events]
+    if not ridges:
+        return out
+    la, lo = best["lat"], best["lon"]
+    trs = load_tracks(a.tracks, start + min(t[0] for t, _ in ridges) - 90, start + max(t[-1] for t, _ in ridges) + 30,
+                      (la - 0.3, lo - 0.5, la + 0.3, lo + 0.5), None, a.geoid_n, max_alt=a.max_dist * 1.2)
+    offs = np.arange(-3, 4)                                    # tolerance : temperature du chemin, trous des traces
+    for name, (t, f) in zip(names, ridges):
+        hz, who, mid = None, "", start + 0.5 * (t[0] + t[-1]) - 15.0
+        idx = offs[:, None] + 3 + np.round(t - t[0]).astype(int)
+        for tr in trs:
+            if len(tr.t) < 4 or not tr.valid(np.array([mid]))[0]:
+                continue
+            x, y = to_enu(np.interp(mid, tr.t, tr.lat), np.interp(mid, tr.t, tr.lon), la, lo)
+            if np.hypot(x, y) > a.max_dist * 1.4:
+                continue
+            g = traj_doppler(tr, start + t[0] - 3, int(idx.max()) + 2, la, lo, z0, z0, best["ground"], c)[0]
+            e = _fit_level(g[idx], f, 0.9)
+            if np.isfinite(e).any() and (hz is None or np.nanmin(e) < hz):
+                hz, who = float(np.nanmin(e)), f"{tr.callsign or tr.icao} ({tr.type or '?'})"
+        out.append(dict(nom=name, ecart_hz=hz, avion=who, explique=hz is not None and hz <= max_hz))
+    return out
+
+
 def cmd_trajectoire(a):
     import time as _time
     clock = _time.time()
@@ -2036,6 +2069,13 @@ def cmd_trajectoire(a):
     base = a.output.rsplit(".", 1)[0]
     json.dump(dict(hasard_hz=chance, n_avions=len(tracks), duree_raies_s=[float(t[-1] - t[0]) for t, _ in ridges]),
               open(base + "_hasard.json", "w"))
+    if a.others and results:
+        others = [json.load(open(p)) for p in a.others]
+        seen = explain_others(others, [os.path.splitext(os.path.basename(p))[0] for p in a.others], results[0], a, t_start, c)
+        json.dump(seen, open(base + "_autres.json", "w"))
+        for r in seen:
+            print(f"passage non utilise {r['nom']} : " + ("aucun avion proche" if r["ecart_hz"] is None else
+                  f"{r['ecart_hz']:.2f} Hz avec {r['avion']}") + (" -> explique" if r["explique"] else " -> pas explique"))
     print(f"temps total : {_time.time() - clock:.0f} s")
     print(f"\nTop {min(a.top, len(rows))} (ecart en Hz, plus bas = mieux) -> {a.output}")
     for r in rows[: a.top]:
@@ -2307,6 +2347,8 @@ def build_parser():
     q.add_argument("--max-refine", type=int, default=150, help="lieux affines")
     q.add_argument("--workers", type=int, default=1)
     q.add_argument("--top", type=int, default=10)
+    q.add_argument("--others", nargs="*", default=[], help="passages non utilises (JSON) : verifie apres coup si le "
+                   "lieu trouve les explique aussi")
     q.add_argument("--decoys", default="", help="decalages (s) d'heures impossibles, ex: -7200,7200 : meme recherche "
                                                 "la ou le lieu ne peut pas etre, pour mesurer ce que donne le hasard")
     q.add_argument("--bb-top", type=int, default=40)

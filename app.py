@@ -232,7 +232,7 @@ if src_kind.endswith("Fichier audio"):
         S.audio = os.path.join(S.job, "audio" + os.path.splitext(up.name)[1].lower())
         with open(S.audio, "wb") as fh:
             fh.write(up.getbuffer())
-        S.info = P.audio_info(S.audio)
+        S.info = P.audio_info(S.audio, up.name)
         S.just_uploaded = True
 else:
     with st.form("yt_form", border=True):
@@ -296,6 +296,7 @@ else:
 info = S.info
 dur = info["duration"] or 0
 guess, why = P.guess_start(info, tz)
+clock = P.file_clock(info, tz)           # debut a la seconde pres, si le fichier le donne
 with st.container(border=True):
     c0, c1, c2, c3 = st.columns([0.8, 1, 1, 1.3], vertical_alignment="bottom")
     c0.metric("Durée", f"{int(dur // 3600)} h {int(dur % 3600 // 60):02d}" if dur >= 3600 else f"{dur / 60:.0f} min")
@@ -305,18 +306,25 @@ with st.container(border=True):
     unknown = st.checkbox("Heure inconnue : chercher toute la journée", value=guess is None,
                           help="Beaucoup plus long, et plus de fausses pistes.")
     tm = c2.time_input("Heure de début (locale)", t0_, step=60, disabled=unknown)
-    uncert_min = c3.number_input("Incertitude (± minutes)", 0, 720, 10 if guess is not None else 15, disabled=unknown,
+    uncert_min = c3.number_input("Incertitude (± minutes)", 0, 720,
+                                 1 if clock is not None else 15 if guess is None else 10 if info.get("from_youtube") else 30,
+                                 disabled=unknown,
                                  help="Mets-en un peu plus que ton doute réel : si la vraie heure est en dehors, "
                                       "le bon lieu ne peut pas être trouvé.")
+    if clock is not None and (unknown or (day, tm.hour, tm.minute) != (guess.date(), guess.hour, guess.minute)):
+        clock = None                     # l'utilisateur a corrige l'heure du fichier
     if unknown:
         local_day = pd.Timestamp(dt.datetime.combine(day, dt.time(0, 0))).tz_localize(tz)
         uncert = max(0.0, (86400 - dur) / 2)
         center_utc = (local_day + pd.Timedelta(seconds=uncert)).tz_convert("UTC")
     else:
-        center_utc = pd.Timestamp(dt.datetime.combine(day, tm)).tz_localize(tz).tz_convert("UTC")
+        center_utc = clock if clock is not None else \
+            pd.Timestamp(dt.datetime.combine(day, tm)).tz_localize(tz).tz_convert("UTC")
         uncert = uncert_min * 60.0
     if guess is not None:
-        st.caption(f"Heure proposée : {guess:%d/%m/%Y %H:%M:%S} ({why}).")
+        st.caption(f"Heure proposée : {guess:%d/%m/%Y %H:%M:%S} ({why})."
+                   + (" Elle est utilisée à la seconde près." if clock is not None else "" if info.get("from_youtube") else
+                      " Rien ne la confirme : si le fichier a été copié ou coupé, elle peut être fausse."))
     elif info.get("from_youtube"):
         st.caption("La date de mise en ligne est proposée, mais ce n'est pas forcément le jour de l'enregistrement : "
                    "vérifie dans la description ou à l'image.")
@@ -365,23 +373,26 @@ def run_locate(pass_files):
     ensure_tracks()
     n = len(pass_files)
     label = f"Localisation avec {n} passage{'s' if n > 1 else ''}"
-    S.chance = []
+    S.chance, S.others = [], []
     if by_traj:
+        rest = [r["fichier"] for r in S.passes if r["fichier"] not in pass_files and r.get("plausible", True) and r.get("raie_t")]
         shifts, tracks = [], S.tracks_csv
         if chance_test and not ext_tracks:
             shifts = P.decoy_shifts(center_utc.timestamp(), uncert, dur, days)
             if shifts:                              # memes jours, deja convertis : seulement plus d'heures a lire
                 tracks = P.build_tracks_fast(t_lo + min(0, *shifts), t_hi + max(0, *shifts), box)
-        S.results, S.best_png, S.chance = progress_step(
+        S.results, S.best_png, S.chance, S.others = progress_step(
             label, P.locate_trajectory, pass_files, tracks, S.audio, center_utc.isoformat(), uncert, S.job,
-            temp_c=temp_c, props_only=props_only, max_refine=max_refine, box=box, workers=workers, decoys=shifts)
+            temp_c=temp_c, props_only=props_only, max_refine=max_refine, box=box, workers=workers, decoys=shifts,
+            others=rest)
     else:
         S.results, S.best_png = step(label, P.locate, pass_files, S.tracks_csv, S.audio, center_utc.isoformat(), uncert,
                                      S.job, temp_c=temp_c, props_only=props_only, max_refine=max_refine, box=box,
                                      same_aircraft=same_ac, workers=workers, speed_tol=speed_tol, dist_tol=dist_tol,
                                      time_tol=time_tol, match_radius=match_r,
                                      heard=[r["fichier"] for r in S.passes])
-    S.loc = dict(n=n, method="trajectoire" if by_traj else "droite", noms=[plabel(r) for r in S.passes if r["fichier"] in pass_files])
+    S.loc = dict(n=n, method="trajectoire" if by_traj else "droite", noms=[plabel(r) for r in S.passes if r["fichier"] in pass_files],
+                 clock=None if clock is None else clock.isoformat())
     S.loc_passes, S.loc_start, S.loc_uncert = list(pass_files), center_utc.isoformat(), uncert
     S.pop("check", None)
 
@@ -628,7 +639,7 @@ if res.empty:
 loc = S.get("loc", dict(n=2, method="trajectoire", noms=[]))
 best = res.iloc[0]
 places = P.distinct_places(res)
-level, reasons = P.confidence(res, S.get("chance", []), loc["n"], loc["method"])
+level, reasons = P.confidence(res, S.get("chance", []), loc["n"], loc["method"], loc.get("clock"), S.get("others", []))
 start_loc = pd.Timestamp(best.start_utc).tz_convert(tz)
 show_box = {"élevée": st.success, "moyenne": st.warning, "faible": st.error}[level]
 title = {"élevée": "Lieu trouvé — confiance élevée", "moyenne": "Lieu probable — confiance moyenne",

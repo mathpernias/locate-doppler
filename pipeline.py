@@ -38,8 +38,9 @@ REGIONS = {
 
 
 # --------------------------------------------------------------------------- audio
-def audio_info(path):
-    """Duree (s), date de creation des metadonnees (UTC) et heure lue dans le nom du fichier."""
+def audio_info(path, name=None):
+    """Duree (s), date de creation des metadonnees (UTC) et heure lue dans le nom du fichier. name : nom d'origine,
+    si l'application a renomme le fichier."""
     r = subprocess.run([D.ffmpeg_exe(), "-hide_banner", "-i", path], capture_output=True, text=True,
                        errors="replace")
     txt = r.stderr
@@ -56,10 +57,24 @@ def audio_info(path):
         except ValueError:
             created = None
     name_time = None
-    m = re.search(r"(\d{1,2})\s*h\s*(\d{2})", os.path.basename(path))
+    m = re.search(r"(?<!\d)(\d{1,2})[\s_]*h[\s_]*(\d{2})(?!\d)", os.path.basename(name or path))
     if m and int(m.group(1)) < 24:
         name_time = (int(m.group(1)), int(m.group(2)))
     return dict(duration=dur, created_utc=created, name_time=name_time)
+
+
+CLOCK_TOL_S = 20.0     # un telephone est a l'heure a quelques secondes pres ; au-dela, le lieu trouve est suspect
+
+
+def file_clock(info, tz):
+    """Debut a la seconde pres (Timestamp UTC) si l'heure des metadonnees est confirmee par celle du nom du fichier,
+    sinon None : seule, l'heure des metadonnees peut etre celle du debut, de la fin ou d'une conversion."""
+    if info.get("from_youtube") or info.get("created_utc") is None or not info.get("name_time"):
+        return None
+    start = guess_start(info, tz)[0]
+    h, mi = info["name_time"]
+    gap = (start.hour * 60 + start.minute - h * 60 - mi + 720) % 1440 - 720
+    return start.tz_convert("UTC") if abs(gap) <= 1 else None
 
 
 def guess_start(info, tz):
@@ -984,12 +999,13 @@ def locate(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=1
 
 
 def locate_trajectory(pass_files, tracks_csv, audio, start_utc, uncert_s, job_dir, temp_c=15, props_only=True,
-                      max_refine=150, box=None, workers=1, decoys=(), auto_elev=True, progress=None):
+                      max_refine=150, box=None, workers=1, decoys=(), auto_elev=True, progress=None, others=()):
     """Compare la raie entiere de chaque passage aux trajectoires ADS-B (voir doppler_locate.py trajectoire).
-    Renvoie (candidats, image des courbes, ecarts obtenus par hasard)."""
+    others : passages non utilises, a expliquer apres coup. Renvoie (candidats, image des courbes, ecarts obtenus
+    par hasard, passages non utilises)."""
     out = os.path.join(job_dir, "candidats.csv")
     base = out[:-4]
-    for f in (out, base + "_best.png", base + "_traces.json", base + "_hasard.json"):
+    for f in (out, base + "_best.png", base + "_traces.json", base + "_hasard.json", base + "_autres.json"):
         if os.path.exists(f):                          # ne jamais montrer l'image d'un calcul precedent
             os.remove(f)
     args = ["trajectoire", *pass_files, "--tracks", tracks_csv, "--audio", audio, "--start", start_utc,
@@ -1003,10 +1019,13 @@ def locate_trajectory(pass_files, tracks_csv, audio, start_utc, uncert_s, job_di
         args.append("--props-only")
     if not auto_elev:
         args.append("--no-auto-elev")
+    if others:
+        args += ["--others", *others]
     run_isolated("doppler_locate.py", args, progress)
     res = pd.read_csv(out, keep_default_na=False) if os.path.exists(out) else pd.DataFrame()
+    seen = json.load(open(base + "_autres.json")) if os.path.exists(base + "_autres.json") else []
     chance = json.load(open(base + "_hasard.json"))["hasard_hz"] if os.path.exists(base + "_hasard.json") else []
-    return res, base + "_best.png", chance
+    return res, base + "_best.png", chance, seen
 
 
 def distance_km(lat1, lon1, lat2, lon2):
@@ -1024,8 +1043,12 @@ def distinct_places(res, min_km=2.0, n=8):
     return out
 
 
-def confidence(res, chance=(), n_passes=2, method="trajectoire"):
+def confidence(res, chance=(), n_passes=2, method="trajectoire", clock=None, others=()):
     """Niveau de confiance (« elevee », « moyenne », « faible ») et raisons, en phrases pour l'utilisateur.
+
+    clock : debut exact lu dans le fichier (file_clock) ; un lieu qui exige une autre heure n'est qu'une piste.
+    others : passages non utilises (locate_trajectory). Mesure : au vrai lieu, au moins un est explique (polder 2 sur
+    2, Oyster Bay 1 sur 4) ; a quatre faux lieux, un seul sur douze. Aucun explique : un niveau de moins.
 
     Methode par trajectoire : on compare l'ecart obtenu a celui que donne le hasard (meme recherche a des heures
     impossibles). Mesures sur deux enregistrements au lieu connu : 0,2 a 0,4 fois le hasard quand le lieu est bon et
@@ -1068,6 +1091,21 @@ def confidence(res, chance=(), n_passes=2, method="trajectoire"):
         if hz >= 2.0 and level != "faible":
             level = "faible"
             why.append(f"les courbes collent mal ({hz:.1f} Hz) : retire les passages douteux")
+    if others:
+        ok = sum(bool(r["explique"]) for r in others)
+        if ok:
+            why.append(f"{ok} passage{'s' if ok > 1 else ''} non utilisé{'s' if ok > 1 else ''} sur {len(others)} "
+                       f"s'explique{'nt' if ok > 1 else ''} aussi depuis ce lieu")
+        else:
+            level = {"élevée": "moyenne"}.get(level, "faible")
+            why.append("depuis ce lieu, aucun avion n'explique " + ("l'autre passage entendu" if len(others) == 1 else
+                       f"les {len(others)} autres passages entendus"))
+    if clock is not None:
+        late = (pd.Timestamp(best.start_utc) - pd.Timestamp(clock)).total_seconds()
+        if abs(late) > CLOCK_TOL_S:
+            level = "faible"
+            why.append(f"ce lieu exige que l'horloge du téléphone soit fausse de {abs(late):.0f} s, ce qui est peu "
+                       "probable")
     if other is None:
         why.append("aucun autre lieu possible trouvé")
     else:

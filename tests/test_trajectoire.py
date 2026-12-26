@@ -94,9 +94,38 @@ def test_confiance():
     assert P.confidence(polder, [], 1)[0] != "élevée"
 
 
+def test_confiance_horloge_et_autres_passages():
+    """Montréal, 16/12/2026 : faux lieu à 80 km, deux Dash 8 à 0,68 Hz (la vraie heure était hors de l'incertitude).
+    Il demandait 49 s de décalage et n'expliquait pas les autres passages."""
+    faux = _res((0.68, 45.29, 0, 0), (1.58, 45.38, 0, 0)).assign(start_utc="2026-12-16T21:55:47+00:00")
+    hasard, heure = [2.71, 1.71], "2026-12-16T21:54:58+00:00"
+    assert P.confidence(faux, hasard)[0] == "élevée"
+    niveau, raisons = P.confidence(faux, hasard, clock=heure)
+    assert niveau == "faible" and any("49 s" in r for r in raisons)
+    assert P.confidence(faux, hasard, clock="2026-12-16T21:55:40+00:00")[0] == "élevée"
+    assert P.confidence(faux, hasard, others=[dict(explique=False)])[0] == "moyenne"
+    assert P.confidence(faux, hasard, others=[dict(explique=False), dict(explique=True)])[0] == "élevée"
+
+
+def test_heure_exacte_du_fichier():
+    info = dict(duration=4230.0, created_utc=pd.Timestamp("2026-12-16T23:05:28Z"), name_time=(16, 55))
+    assert P.file_clock(info, "America/Toronto") == pd.Timestamp("2026-12-16T21:54:58Z")
+    assert P.file_clock(info | dict(name_time=(15, 0)), "America/Toronto") is None      # le nom contredit
+    assert P.file_clock(info | dict(name_time=None), "America/Toronto") is None         # rien ne confirme
+
+
 def test_heures_impossibles():
     jour = [dt.date(2025, 3, 20)]
     c = P.D.parse_time("2025-03-20T13:00:00Z")
     sh = P.decoy_shifts(c, 900, 3600, jour)
     assert len(sh) == 2 and all(abs(s) >= 2 * 900 + 3600 for s in sh)   # aucun recouvrement avec la vraie période
     assert P.decoy_shifts(c, 41400, 3600, jour) == []                  # heure inconnue : pas de place
+
+
+def test_heure_lue_dans_le_nom(tmp_path):
+    """Le téléphone écrit « 16 h 55 » ; un envoi peut remplacer les espaces par « _ », et l'app renomme le fichier."""
+    for nom in ("16 déc. à 16 h 55.m4a", "16_déc._à_16_h_55.m4a", "16_d_c.___16_h_55.m4a"):
+        (tmp_path / nom).write_bytes(b"")
+        assert P.audio_info(str(tmp_path / nom))["name_time"] == (16, 55)
+    (tmp_path / "audio.m4a").write_bytes(b"")
+    assert P.audio_info(str(tmp_path / "audio.m4a"), "16 déc. à 16 h 55.m4a")["name_time"] == (16, 55)

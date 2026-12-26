@@ -41,7 +41,12 @@ heure connue à ±15 min.*
 
 La **confiance** vient surtout du **test du hasard** : la même recherche est refaite à des heures où l'enregistrement
 n'a pas pu avoir lieu. Si elle y trouve un accord aussi bon, le lieu proposé peut être une coïncidence et l'app
-l'annonce comme une simple piste.
+l'annonce comme une simple piste. Deux autres contrôles peuvent la baisser :
+
+- **l'heure du fichier** : si le nom (« 16 h 55 ») confirme l'heure des métadonnées, elle est utilisée à la seconde près.
+  Un lieu qui exige plus de 20 s de décalage n'est qu'une piste. Sans cette confirmation, l'app propose ±30 min : un
+  fichier copié ou coupé porte souvent l'heure de la copie ;
+- **les passages non utilisés** : au vrai lieu, d'autres passages s'expliquent en général aussi par un avion réel.
 
 Mesures sur deux enregistrements dont le lieu est connu, heure à ±15 min :
 
